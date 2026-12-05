@@ -37,6 +37,21 @@ The document is much shorter but was a bit difficult to understand. So I prompte
 
 4. Right now my goal is to use the cell graph to retrieve similar images in the training portion and use their Question and Answers as descriptions to give the model.
 
+5. Initially I implemented a baseline RAG pipeline following a youtube video related to this github repository https://github.com/krishnaik06/Agentic-LanggraphCrash-course.git
+
+6. I added some additional functionality like using the path-vqa training subset to create the index. I used "openai/clip-vit-base-patch32" for embedding the images.
+
+7. After some research I found a multimodal medical text and image comprehension model, " google/medgemma-4b-it" which is perfect for my use case. From the model page in huggingface, "MedGemma is a collection of Gemma 3 variants that are trained for performance on medical text and image comprehension".
+
+8. I added the functionality to visualize examples from the test subset and check how the retrieval works (I used copilot to help me here).
+
+9. I also added a QA with retrieval pipeline using "google/medgemma-4b-it" where it uses retrieval from the training subset index that I created earlier to answer questions in path-vqa. A simple pipeline was already there from the gihub repository I just edited it to adapt it to the dataset (I used copilot to help me here).
+
+10. Now, with the pipeline working in the notebook I told Claude 5.5 (Thinking: Medium) to
+"Now from the notebook create seperate scripts to use the part of embedding model to create embeddings from the training part and store them in FAISS as a seperate script. The part about showing the examples as another script. The part about evaluation as another script. Create a requirements.txt for libraries installed."
+This should help me implement the actual retrieval with cell-graph.
+
+11. I also created a README_LLM.md for all the information created by LLMs regarding the project.
 ## Suggested Resources
 
 **Dataset: PathVQA**

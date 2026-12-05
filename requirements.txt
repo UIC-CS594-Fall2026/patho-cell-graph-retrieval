@@ -1,0 +1,22 @@
+# Core (used by build_index.py, show_examples.py, evaluate.py)
+transformers==5.23.0
+tokenizers==0.23.1
+datasets
+torch
+pillow
+numpy
+tqdm
+faiss-cpu
+langchain
+langchain-community
+python-dotenv
+matplotlib
+scikit-learn
+
+# Installed in the notebook but not used by the scripts (PDF processing / agents)
+pymupdf
+langgraph
+langsmith
+langchain-groq
+langchain_tavily
+langchain-text-splitters
