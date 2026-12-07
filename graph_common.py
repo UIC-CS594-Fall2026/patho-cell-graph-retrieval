@@ -363,19 +363,50 @@ def precomputed_embeddings():
 
 
 class GraphRetriever:
-    def __init__(self, index_path=DEFAULT_GRAPH_INDEX_PATH):
+    def __init__(self, index_paths=DEFAULT_GRAPH_INDEX_PATH):
+        """Load one graph index, or several merged into one (e.g. PathVQA + ARCH).
+
+        All indexes must be built with the same GraphConfig so their fingerprints and
+        graphs are comparable.
+        """
         from langchain_community.vectorstores import FAISS
 
-        if not os.path.exists(os.path.join(index_path, "index.faiss")):
-            raise FileNotFoundError(f"No graph index at '{index_path}'. Run build_graph_index.py first.")
-        print(f"Loading graph index from {index_path}")
-        self.cfg = GraphConfig.load(index_path)
-        self.graphs = load_graphs(index_path)
-        self.vector_store = FAISS.load_local(
-            folder_path=index_path,
-            embeddings=precomputed_embeddings(),
-            allow_dangerous_deserialization=True,
-        )
+        if isinstance(index_paths, str):
+            index_paths = [index_paths]
+
+        self.cfg, self.graphs, self.vector_store = None, {}, None
+        for path in index_paths:
+            if not os.path.exists(os.path.join(path, "index.faiss")):
+                raise FileNotFoundError(f"No graph index at '{path}'. Run build_graph_index.py first.")
+            print(f"Loading graph index from {path}")
+            cfg = GraphConfig.load(path)
+            if self.cfg is None:
+                self.cfg = cfg
+            elif cfg != self.cfg:
+                raise ValueError(f"{path} was built with different graph settings than {index_paths[0]}:\n"
+                                 f"  {cfg}\n  {self.cfg}\nRebuild one of them with matching settings.")
+            self.graphs.update(load_graphs(path))
+            store = FAISS.load_local(
+                folder_path=path,
+                embeddings=precomputed_embeddings(),
+                allow_dangerous_deserialization=True,
+            )
+            if self.vector_store is None:
+                self.vector_store = store
+            else:
+                self.vector_store.merge_from(store)
+
+    def _fgw_rerank(self, query_graph, candidates, k, alpha):
+        """candidates: (doc, extra metadata) pairs. Returns the k closest by FGW, as new Documents."""
+        from langchain_core.documents import Document
+
+        scored = []
+        for doc, extra in candidates:
+            dist = fgw_distance(query_graph, self.graphs[doc.metadata["image_id"]], alpha=alpha)
+            scored.append((dist, Document(page_content=doc.page_content,
+                                          metadata={**doc.metadata, **extra, "fgw_distance": dist})))
+        scored.sort(key=lambda item: item[0])
+        return [doc for _, doc in scored[:k]]
 
     def retrieve(self, image, k=10, shortlist=50, alpha=0.5, return_query_graph=False):
         """Shortlist by fingerprint in FAISS, then re-rank the shortlist by FGW distance."""
@@ -385,54 +416,42 @@ class GraphRetriever:
         candidates = self.vector_store.similarity_search_with_score_by_vector(
             fingerprint, k=max(shortlist, k)
         )
-        scored = []
-        for doc, fp_distance in candidates:
-            dist = fgw_distance(query_graph, self.graphs[doc.metadata["image_id"]], alpha=alpha)
-            doc.metadata = {**doc.metadata,
-                            "fingerprint_distance": float(fp_distance),
-                            "fgw_distance": dist}
-            scored.append((dist, doc))
-        scored.sort(key=lambda item: item[0])
-
-        docs = [doc for _, doc in scored[:k]]
+        docs = self._fgw_rerank(
+            query_graph, [(doc, {"fingerprint_distance": float(d)}) for doc, d in candidates], k, alpha
+        )
         return (docs, query_graph) if return_query_graph else docs
 
-    def _docs_by_train_row(self):
-        """Map every train row index to the graph-index Document of its (de-duplicated) image."""
-        if not hasattr(self, "_row_map"):
-            self._row_map = {}
+    def _docs_by_clip_image_id(self):
+        """Map CLIP-index image ids to graph-index Documents.
+
+        PathVQA's CLIP index has one entry per question ('train_<row>'), while the graph
+        index has one per unique image, so every row of an image maps to its graph entry.
+        ARCH ids are the same in both indexes.
+        """
+        if not hasattr(self, "_id_map"):
+            self._id_map = {}
             for doc_id in self.vector_store.index_to_docstore_id.values():
                 doc = self.vector_store.docstore.search(doc_id)
-                for row in doc.metadata["rows"]:
-                    self._row_map[row] = doc
-        return self._row_map
+                self._id_map[doc.metadata["image_id"]] = doc
+                for row in doc.metadata.get("rows", []):
+                    self._id_map[f"train_{row}"] = doc
+        return self._id_map
 
-    def rerank_candidates(self, image, candidate_rows, k=10, shortlist=50, alpha=0.5):
-        """Re-rank externally shortlisted train rows (e.g. from CLIP) by FGW distance.
+    def rerank_candidates(self, image, candidate_ids, k=10, shortlist=50, alpha=0.5):
+        """Re-rank externally shortlisted images (e.g. from CLIP) by FGW distance.
 
-        candidate_rows: train row indices, best first. Rows of the same image are merged,
-        and images missing from the graph index (e.g. a --max-images build) are skipped.
+        candidate_ids: image ids, best first. Ids of the same image are merged, and images
+        missing from the graph index (e.g. a --max-images build) are skipped.
         """
-        from langchain_core.documents import Document
-
-        row_map = self._docs_by_train_row()
+        id_map = self._docs_by_clip_image_id()
         candidates, seen = [], set()
-        for rank, row in enumerate(candidate_rows, start=1):
-            doc = row_map.get(row)
+        for rank, image_id in enumerate(candidate_ids, start=1):
+            doc = id_map.get(image_id)
             if doc is None or doc.metadata["image_id"] in seen:
                 continue
             seen.add(doc.metadata["image_id"])
-            candidates.append((rank, doc))
+            candidates.append((doc, {"candidate_rank": rank}))
             if len(candidates) == max(shortlist, k):
                 break
 
-        query_graph = image_to_graph(image, self.cfg)
-        scored = []
-        for candidate_rank, doc in candidates:
-            dist = fgw_distance(query_graph, self.graphs[doc.metadata["image_id"]], alpha=alpha)
-            scored.append((dist, Document(page_content=doc.page_content,
-                                          metadata={**doc.metadata,
-                                                    "candidate_rank": candidate_rank,
-                                                    "fgw_distance": dist})))
-        scored.sort(key=lambda item: item[0])
-        return [doc for _, doc in scored[:k]]
+        return self._fgw_rerank(image_to_graph(image, self.cfg), candidates, k, alpha)

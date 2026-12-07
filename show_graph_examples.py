@@ -7,6 +7,7 @@ first Q/A pair.
 Usage:
     python show_graph_examples.py --test-idx 0 --k 6
     python show_graph_examples.py --test-idx 0 --alpha 0.8 --save-dir figures
+    python show_graph_examples.py --test-idx 0 --graph-index-path faiss_pathvqa_graph_index faiss_arch_graph_index
 """
 
 import argparse
@@ -15,7 +16,14 @@ import os
 import matplotlib.pyplot as plt
 
 from graph_common import DEFAULT_GRAPH_INDEX_PATH, GraphRetriever
-from rag_common import get_dataset, get_train_image_by_id, to_rgb
+from arch_dataset import set_arch_dir
+from rag_common import (
+    ARCH_GRAPH_INDEX_PATH,
+    get_dataset,
+    get_image_by_id,
+    short_context,
+    to_rgb,
+)
 
 
 def draw_graph(ax, image, graph, title):
@@ -36,9 +44,12 @@ def main():
     parser.add_argument("--k", type=int, default=6)
     parser.add_argument("--shortlist", type=int, default=50)
     parser.add_argument("--alpha", type=float, default=0.5)
-    parser.add_argument("--graph-index-path", default=DEFAULT_GRAPH_INDEX_PATH)
+    parser.add_argument("--graph-index-path", nargs="+", default=[DEFAULT_GRAPH_INDEX_PATH],
+                        help=f"One or more graph indexes, e.g. {DEFAULT_GRAPH_INDEX_PATH} {ARCH_GRAPH_INDEX_PATH}")
+    parser.add_argument("--arch-dir", default=None, help="Where download_arch.py put ARCH.")
     parser.add_argument("--save-dir", default=None, help="Save the figure here instead of opening a window.")
     args = parser.parse_args()
+    set_arch_dir(args.arch_dir)
 
     retriever = GraphRetriever(args.graph_index_path)
     test_row = get_dataset()["test"][args.test_idx]
@@ -55,7 +66,7 @@ def main():
     for rank, doc in enumerate(docs, start=1):
         m = doc.metadata
         print(f"  {rank}. {m['image_id']} | FGW {m['fgw_distance']:.4f} | fingerprint {m['fingerprint_distance']:.4f}"
-              f" | {m['num_nodes']} nodes | Q: {m['question']} | A: {m['answer']}")
+              f" | {m['num_nodes']} nodes | {short_context(m, 200).replace(chr(10), ' | ')}")
 
     cols = min(4, args.k + 1)
     rows = (args.k + 1 + cols - 1) // cols
@@ -66,9 +77,8 @@ def main():
                f"Query: test {args.test_idx}\nQ: {test_row['question'][:40]}\nA: {test_row['answer'][:40]}")
     for i, doc in enumerate(docs, start=1):
         m = doc.metadata
-        draw_graph(axes[i], get_train_image_by_id(m["image_id"]), retriever.graphs[m["image_id"]],
-                   f"Top {i}: {m['image_id']} (FGW {m['fgw_distance']:.3f})\n"
-                   f"Q: {m['question'][:40]}\nA: {m['answer'][:40]}")
+        draw_graph(axes[i], get_image_by_id(m["image_id"]), retriever.graphs[m["image_id"]],
+                   f"Top {i}: {m['image_id'][:20]} (FGW {m['fgw_distance']:.3f})\n{short_context(m)}")
     for ax in axes[len(docs) + 1:]:
         ax.axis("off")
     plt.tight_layout()

@@ -7,8 +7,13 @@ Every Q/A pair of that image is kept in the FAISS metadata.
 SAM 2 is slow, so graphs are checkpointed to <index>/graphs.pkl as they are
 built. Re-running the script resumes where it stopped.
 
+--dataset arch indexes the ARCH images instead (run download_arch.py first),
+one entry per image with its caption, into faiss_arch_graph_index/. Use the same
+graph settings for both indexes so they can be searched together.
+
 Usage:
     python build_graph_index.py                      # all unique train images
+    python build_graph_index.py --dataset arch       # ARCH books + PubMed images
     python build_graph_index.py --max-images 200     # quick subset
     python build_graph_index.py --points-per-side 16 # faster, fewer small objects
     python build_graph_index.py --points-per-batch 16 # less GPU/CPU memory, same masks
@@ -33,7 +38,8 @@ from graph_common import (
     precomputed_embeddings,
     save_graphs,
 )
-from rag_common import get_dataset, get_train_image_by_id
+from arch_dataset import ARCH_SUBSETS, load_arch_records, set_arch_dir
+from rag_common import ARCH_GRAPH_INDEX_PATH, get_dataset, get_image_by_id
 
 
 def group_train_images(train_split):
@@ -49,20 +55,31 @@ def group_train_images(train_split):
         key = hashlib.md5(image_bytes).hexdigest()
 
         if key not in groups:
-            groups[key] = {"image_id": f"train_{i}", "rows": [], "qa_pairs": []}
+            groups[key] = {"source": "path-vqa", "split": "train", "type": "image",
+                           "image_id": f"train_{i}", "rows": [], "qa_pairs": []}
         groups[key]["rows"].append(i)
         groups[key]["qa_pairs"].append({
             "question": str(row.get("question", "")).strip(),
             "answer": str(row.get("answer", "")).strip(),
         })
-    return list(groups.values())
+
+    items = list(groups.values())
+    for item in items:
+        # First Q/A for compatibility with the CLIP baseline; all of them in qa_pairs
+        item["question"] = item["qa_pairs"][0]["question"]
+        item["answer"] = item["qa_pairs"][0]["answer"]
+    return items
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--index-path", default=DEFAULT_GRAPH_INDEX_PATH)
+    parser.add_argument("--dataset", choices=["pathvqa", "arch"], default="pathvqa")
+    parser.add_argument("--index-path", default=None,
+                        help=f"Default: {DEFAULT_GRAPH_INDEX_PATH} (pathvqa) or {ARCH_GRAPH_INDEX_PATH} (arch).")
+    parser.add_argument("--arch-dir", default=None, help="Where download_arch.py put ARCH (default: data/arch).")
+    parser.add_argument("--arch-subsets", nargs="+", choices=ARCH_SUBSETS, default=list(ARCH_SUBSETS))
     parser.add_argument("--max-images", type=int, default=None,
-                        help="Only process the first N unique train images (default: all).")
+                        help="Only process the first N unique images (default: all).")
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--overwrite", action="store_true",
                         help="Delete the existing index and graphs and start from scratch.")
@@ -77,6 +94,9 @@ def main():
     parser.add_argument("--allow-cpu", action="store_true",
                         help="Run even without a GPU (very slow, needs a lot of RAM).")
     args = parser.parse_args()
+    if args.index_path is None:
+        args.index_path = DEFAULT_GRAPH_INDEX_PATH if args.dataset == "pathvqa" else ARCH_GRAPH_INDEX_PATH
+    set_arch_dir(args.arch_dir)
 
     device = get_device()
     print(f"Device: {device}")
@@ -109,44 +129,40 @@ def main():
             )
     cfg.save(args.index_path)
 
-    groups = group_train_images(get_dataset()["train"])
-    print(f"{len(groups)} unique images in the train split")
+    if args.dataset == "pathvqa":
+        items = group_train_images(get_dataset()["train"])
+        print(f"{len(items)} unique images in the PathVQA train split")
+    else:
+        items = load_arch_records(args.arch_subsets)
+        print(f"{len(items)} ARCH images ({', '.join(args.arch_subsets)})")
     if args.max_images is not None:
-        groups = groups[:args.max_images]
+        items = items[:args.max_images]
 
     graphs = load_graphs(args.index_path)
-    todo = [g for g in groups if g["image_id"] not in graphs]
+    todo = [item for item in items if item["image_id"] not in graphs]
     print(f"{len(graphs)} graphs already built, {len(todo)} to go")
 
-    for n_done, group in enumerate(tqdm(todo, desc="SAM 2 + DINOv3 graphs", unit="image"), start=1):
+    for n_done, item in enumerate(tqdm(todo, desc="SAM 2 + DINOv3 graphs", unit="image"), start=1):
         try:
-            image = get_train_image_by_id(group["image_id"])
-            graphs[group["image_id"]] = image_to_graph(image, cfg)
+            image = get_image_by_id(item["image_id"])
+            graphs[item["image_id"]] = image_to_graph(image, cfg)
         except Exception as e:
-            print(f"Error building graph for {group['image_id']}: {e}")
+            print(f"Error building graph for {item['image_id']}: {e}")
         if n_done % args.checkpoint_every == 0:
             save_graphs(graphs, args.index_path)
     save_graphs(graphs, args.index_path)
 
     # Fingerprints -> FAISS (one entry per unique image)
     text_embeddings, metadatas = [], []
-    for group in groups:
-        graph = graphs.get(group["image_id"])
+    for item in items:
+        graph = graphs.get(item["image_id"])
         if graph is None:
             continue
-        text_embeddings.append((f"[Graph: {group['image_id']}]", graph_fingerprint(graph, cfg)))
+        text_embeddings.append((f"[Graph: {item['image_id']}]", graph_fingerprint(graph, cfg)))
         metadatas.append({
-            "source": "path-vqa",
-            "split": "train",
-            "type": "image",
-            "image_id": group["image_id"],
-            "rows": group["rows"],
+            **item,
             "num_nodes": int(len(graph["centroids"])),
             "num_edges": int(len(graph["edges"])),
-            # First Q/A for compatibility with the CLIP baseline; all of them in qa_pairs
-            "question": group["qa_pairs"][0]["question"],
-            "answer": group["qa_pairs"][0]["answer"],
-            "qa_pairs": group["qa_pairs"],
         })
 
     vector_store = FAISS.from_embeddings(

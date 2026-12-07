@@ -11,6 +11,7 @@ Usage:
     python show_examples.py rag --k 10                  # random test row
     python show_examples.py rag --test-idx 42 --save-dir figures
     python show_examples.py retrieval --retriever graph   # entity-graph retrieval
+    python show_examples.py retrieval --index-set both    # PathVQA + ARCH indexes together
 """
 
 import argparse
@@ -24,9 +25,10 @@ from rag_common import (
     add_retriever_args,
     build_retrieve_fn,
     get_dataset,
-    get_train_image_by_id,
+    get_image_by_id,
     load_medgemma,
     multimodal_rag_pipeline,
+    short_context,
 )
 
 
@@ -77,16 +79,14 @@ def show_retrieval_example(retrieve_fn, test_idx, k, save_dir):
         ax = axes[idx]
         image_id = doc.metadata.get("image_id")
         try:
-            ax.imshow(get_train_image_by_id(image_id))
+            ax.imshow(get_image_by_id(image_id))
         except Exception:
             ax.text(0.5, 0.5, "Image not found", ha="center", va="center")
         ax.axis("off")
-        pred_q = doc.metadata.get("question", "")
-        pred_a = doc.metadata.get("answer", "")
-        title = f"Top {idx + 1}"
+        title = f"Top {idx + 1} [{doc.metadata.get('source', '')}]"
         if "fgw_distance" in doc.metadata:
             title += f" (FGW {doc.metadata['fgw_distance']:.3f})"
-        ax.set_title(f"{title}\nQ: {pred_q[:40]}\nA: {pred_a[:40]}", fontsize=9)
+        ax.set_title(f"{title}\n{short_context(doc.metadata)}", fontsize=9)
 
     for j in range(len(image_results), len(axes)):
         axes[j].axis("off")
@@ -95,7 +95,7 @@ def show_retrieval_example(retrieve_fn, test_idx, k, save_dir):
     show_or_save(fig, save_dir, f"test_{test_idx}_retrieved.png")
 
     for doc in retrieved_docs:
-        print(f"  - {doc.metadata['image_id']} | Q: {doc.metadata['question']} | A: {doc.metadata['answer']}")
+        print(f"  - {doc.metadata['image_id']} | {short_context(doc.metadata, 200).replace(chr(10), ' | ')}")
 
 
 def show_rag_example(retrieve_fn, pipe, test_idx, k, save_dir):
@@ -114,7 +114,7 @@ def show_rag_example(retrieve_fn, pipe, test_idx, k, save_dir):
 
     print(f"Retrieved {len(retrieved_docs)} images:")
     for doc in retrieved_docs:
-        print(f"  - {doc.metadata['image_id']} | Q: {doc.metadata['question']} | A: {doc.metadata['answer']}")
+        print(f"  - {doc.metadata['image_id']} | {short_context(doc.metadata, 200).replace(chr(10), ' | ')}")
 
     print(f"\nQuestion: {test_row['question']}")
     print(f"Ground-truth answer: {test_row['answer']}")

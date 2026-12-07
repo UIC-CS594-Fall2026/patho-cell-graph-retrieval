@@ -2,6 +2,8 @@
 
 Extracted from multimodalRAGbaseline.ipynb so the indexing, example and
 evaluation scripts use the same embedding model, dataset access and retrieval.
+Indexed images come from PathVQA train (ids 'train_<row>', with Q/A pairs) or
+ARCH (ids 'arch_<subset>_<uuid>', with captions).
 """
 
 import os
@@ -19,6 +21,9 @@ load_dotenv()
 CLIP_MODEL_ID = "openai/clip-vit-base-patch32"
 DATASET_ID = "flaviagiammarino/path-vqa"
 DEFAULT_VECTOR_STORE_PATH = "faiss_pathvqa_index_baseline"
+DEFAULT_GRAPH_INDEX_PATH = "faiss_pathvqa_graph_index"
+ARCH_VECTOR_STORE_PATH = "faiss_arch_clip_index"
+ARCH_GRAPH_INDEX_PATH = "faiss_arch_graph_index"
 DEFAULT_MEDGEMMA_PATH = "../google/medgemma-4b-it"
 
 
@@ -130,20 +135,54 @@ def get_train_image_by_id(image_id):
     return to_rgb(train_split[idx]["image"])
 
 
+def get_image_by_id(image_id):
+    """Load any indexed image: 'train_<row>' (PathVQA) or 'arch_<subset>_<uuid>' (ARCH)."""
+    if image_id.startswith("arch_"):
+        from arch_dataset import get_arch_image_by_id
+
+        return get_arch_image_by_id(image_id)
+    return get_train_image_by_id(image_id)
+
+
+def context_text(metadata):
+    """The text that goes with a retrieved image: its Q/A pairs (PathVQA) or caption (ARCH)."""
+    if metadata.get("source") == "arch":
+        return f"Caption: {metadata['caption']}"
+    # Graph index entries are unique images carrying all their Q/A pairs
+    qa_pairs = metadata.get("qa_pairs") or [{"question": metadata["question"], "answer": metadata["answer"]}]
+    return "\n".join(f"Question: {qa['question']}\nAnswer: {qa['answer']}" for qa in qa_pairs)
+
+
+def short_context(metadata, width=40):
+    """One or two short lines for figure titles and printouts."""
+    if metadata.get("source") == "arch":
+        return f"Caption: {metadata['caption'][:width]}"
+    return f"Q: {metadata['question'][:width]}\nA: {metadata['answer'][:width]}"
+
+
 # ---------------------------------------------------------------------------
 # Vector store + retrieval
 # ---------------------------------------------------------------------------
-def load_vector_store(vector_store_path=DEFAULT_VECTOR_STORE_PATH):
-    if not os.path.isdir(vector_store_path):
-        raise FileNotFoundError(
-            f"No vector store at '{vector_store_path}'. Run build_index.py first."
+def load_vector_store(vector_store_paths=DEFAULT_VECTOR_STORE_PATH):
+    """Load one CLIP index, or several merged into one (e.g. PathVQA + ARCH)."""
+    if isinstance(vector_store_paths, str):
+        vector_store_paths = [vector_store_paths]
+
+    merged = None
+    for path in vector_store_paths:
+        if not os.path.isdir(path):
+            raise FileNotFoundError(f"No vector store at '{path}'. Run build_index.py first.")
+        print(f"Loading vector store from {path}")
+        store = FAISS.load_local(
+            folder_path=path,
+            embeddings=embedding_model,
+            allow_dangerous_deserialization=True,
         )
-    print(f"Loading vector store from {vector_store_path}")
-    return FAISS.load_local(
-        folder_path=vector_store_path,
-        embeddings=embedding_model,
-        allow_dangerous_deserialization=True,
-    )
+        if merged is None:
+            merged = store
+        else:
+            merged.merge_from(store)
+    return merged
 
 
 def retrieve_multimodal(vector_store, query, k=5, mode="text"):
@@ -164,10 +203,15 @@ def add_retriever_args(parser):
                         help="clip: CLIP image embeddings (baseline). graph: SAM 2 + DINOv3 entity graphs, "
                              "shortlisted by graph fingerprint. clip_graph: shortlisted by CLIP, "
                              "re-ranked by graph FGW distance.")
-    parser.add_argument("--vector-store-path", default=DEFAULT_VECTOR_STORE_PATH,
-                        help="CLIP index folder (--retriever clip).")
-    parser.add_argument("--graph-index-path", default="faiss_pathvqa_graph_index",
-                        help="Graph index folder (--retriever graph).")
+    parser.add_argument("--vector-store-path", nargs="+", default=[DEFAULT_VECTOR_STORE_PATH],
+                        help="CLIP index folder(s) (clip / clip_graph). Several are searched together.")
+    parser.add_argument("--graph-index-path", nargs="+", default=[DEFAULT_GRAPH_INDEX_PATH],
+                        help="Graph index folder(s) (graph / clip_graph). Several are searched together.")
+    parser.add_argument("--index-set", choices=["pathvqa", "arch", "both"], default=None,
+                        help="Shortcut for the default index folders of PathVQA, ARCH or both "
+                             "(overrides --vector-store-path / --graph-index-path).")
+    parser.add_argument("--arch-dir", default=None,
+                        help="Where download_arch.py put ARCH (default: $ARCH_DIR or data/arch).")
     parser.add_argument("--shortlist", type=int, default=50,
                         help="Number of unique images re-ranked with FGW (graph / clip_graph).")
     parser.add_argument("--alpha", type=float, default=0.5,
@@ -176,6 +220,18 @@ def add_retriever_args(parser):
 
 def build_retrieve_fn(args):
     """Return retrieve(image, k) -> list of Documents for the chosen retriever."""
+    if args.index_set:
+        clip_paths = {"pathvqa": [DEFAULT_VECTOR_STORE_PATH], "arch": [ARCH_VECTOR_STORE_PATH],
+                      "both": [DEFAULT_VECTOR_STORE_PATH, ARCH_VECTOR_STORE_PATH]}
+        graph_paths = {"pathvqa": [DEFAULT_GRAPH_INDEX_PATH], "arch": [ARCH_GRAPH_INDEX_PATH],
+                       "both": [DEFAULT_GRAPH_INDEX_PATH, ARCH_GRAPH_INDEX_PATH]}
+        args.vector_store_path = clip_paths[args.index_set]
+        args.graph_index_path = graph_paths[args.index_set]
+    if args.arch_dir:
+        from arch_dataset import set_arch_dir
+
+        set_arch_dir(args.arch_dir)
+
     if args.retriever == "clip":
         vector_store = load_vector_store(args.vector_store_path)
         return lambda image, k: retrieve_multimodal(vector_store, to_rgb(image), k=k, mode="image")
@@ -186,15 +242,15 @@ def build_retrieve_fn(args):
     if args.retriever == "graph":
         return lambda image, k: retriever.retrieve(to_rgb(image), k=k, shortlist=args.shortlist, alpha=args.alpha)
 
-    # clip_graph: CLIP shortlist, FGW re-rank. The CLIP index has one entry per question
-    # (~7.6 per image), so fetch extra rows to still get `shortlist` unique images.
+    # clip_graph: CLIP shortlist, FGW re-rank. The PathVQA CLIP index has one entry per question
+    # (~7.6 per image), so fetch extra entries to still get `shortlist` unique images.
     vector_store = load_vector_store(args.vector_store_path)
 
     def retrieve_clip_graph(image, k):
         image = to_rgb(image)
         clip_docs = retrieve_multimodal(vector_store, image, k=10 * max(args.shortlist, k), mode="image")
-        rows = [doc.metadata["index"] for doc in clip_docs]
-        return retriever.rerank_candidates(image, rows, k=k, shortlist=args.shortlist, alpha=args.alpha)
+        image_ids = [doc.metadata["image_id"] for doc in clip_docs]
+        return retriever.rerank_candidates(image, image_ids, k=k, shortlist=args.shortlist, alpha=args.alpha)
 
     return retrieve_clip_graph
 
@@ -209,7 +265,7 @@ def load_medgemma(model_path=DEFAULT_MEDGEMMA_PATH):
 
 
 def create_medgemma_messages(test_image, question, retrieved_docs):
-    """Build a chat message: retrieved images (with their Q/A), then the test image and question."""
+    """Build a chat message: retrieved images (with their Q/A or caption), then the test image and question."""
     content = [{
         "type": "text",
         "text": "Here are reference pathology images, each with a related question and answer:",
@@ -222,20 +278,13 @@ def create_medgemma_messages(test_image, question, retrieved_docs):
             continue
 
         try:
-            retrieved_image = get_train_image_by_id(image_id)
+            retrieved_image = get_image_by_id(image_id)
         except Exception:
             continue
 
         content.append({"type": "text", "text": f"Reference image {i} ({image_id}):"})
         content.append({"type": "image", "image": retrieved_image})
-        # Graph index entries are unique images carrying all their Q/A pairs
-        qa_pairs = doc.metadata.get("qa_pairs") or [
-            {"question": doc.metadata["question"], "answer": doc.metadata["answer"]}
-        ]
-        content.append({
-            "type": "text",
-            "text": "\n".join(f"Question: {qa['question']}\nAnswer: {qa['answer']}" for qa in qa_pairs),
-        })
+        content.append({"type": "text", "text": context_text(doc.metadata)})
 
     # Query: test image and question
     content.append({"type": "text", "text": "Test image:"})

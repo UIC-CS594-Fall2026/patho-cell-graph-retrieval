@@ -5,6 +5,7 @@ Usage:
     python evaluate.py --subset-size 200 --output results/eval_k10.json
     python evaluate.py --retriever graph --k 5 --output results/eval_graph_k5.json
     python evaluate.py --retriever clip_graph --k 5 --output results/eval_clip_graph_k5.json
+    python evaluate.py --retriever graph --index-set both --k 5   # PathVQA + ARCH indexes
 """
 
 import argparse
@@ -85,6 +86,8 @@ def main():
                 "subset_size": len(results),
                 "k": args.k,
                 "retriever": args.retriever,
+                "clip_indexes": args.vector_store_path if args.retriever != "graph" else None,
+                "graph_indexes": args.graph_index_path if args.retriever != "clip" else None,
                 "shortlist": args.shortlist if args.retriever != "clip" else None,
                 "alpha": args.alpha if args.retriever != "clip" else None,
                 "exact_match_accuracy": exact_match_accuracy,

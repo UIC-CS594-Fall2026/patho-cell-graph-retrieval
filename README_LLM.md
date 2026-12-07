@@ -122,3 +122,97 @@ Settings fixed when the index is built (`build_graph_index.py`): `--points-per-s
 - Checked on the real train split: de-duplication (19,654 rows → 2,599 unique images).
 
 Start with `--max-images 50` and `show_graph_examples.py` to check that SAM 2 picks out sensible entities in pathology images before building the full index. The mask thresholds may need tuning.
+
+---
+
+# ARCH as a Second Index
+
+[ARCH](https://warwick.ac.uk/fac/cross_fac/tia/data/arch) (Gamper & Rajpoot, CVPR 2021) is a set of histopathology images with captions, taken from pathology textbooks (`books`) and PubMed articles (`pubmed`). It goes through the same pipelines as PathVQA (CLIP index, graph index), and it can be searched alone or together with PathVQA.
+
+**License:** CC BY-NC-SA 4.0, research use only. If you publish work that uses ARCH, you must cite:
+> Gamper, J. and Rajpoot, N. "Multiple Instance Captioning: Learning Representations from Histopathology Textbooks and Articles." CVPR 2021.
+
+## Dataset
+
+| Subset | Zip size | Captions | Images | Fields in `captions.json` |
+|---|---|---|---|---|
+| books | 5.3 GB | 4,305 | 4,270 | `figure_id`, `letter`, `caption`, `uuid` |
+| pubmed | 0.5 GB | 3,309 | 3,309 | `caption`, `uuid` |
+
+- Images are in `<subset>_set/images/<uuid>.png` (books) and `.jpg`/`.png` (pubmed). Captions whose image file is missing are skipped.
+- In the books set, the panels of one figure (`letter` A, B, …) share the figure's full caption.
+- Each ARCH image is one index entry, with id `arch_<subset>_<uuid>`. In the MedGemma prompt it comes with `Caption: …` in place of the Q/A pairs that PathVQA images have.
+
+## Files
+
+| File | What it does |
+|---|---|
+| [download_arch.py](download_arch.py) | Downloads and extracts the zips into `data/arch/`. Downloads resume if interrupted, macOS metadata files in the zips are skipped, and the zips are deleted afterwards unless `--keep-zip`. |
+| [dedup_arch.py](dedup_arch.py) | Removes ARCH images that duplicate PathVQA test images (see below). |
+| [arch_dataset.py](arch_dataset.py) | Reads captions and images. The data folder is set with `--arch-dir` or the `ARCH_DIR` environment variable (default `data/arch`). |
+| [build_index.py](build_index.py), [build_graph_index.py](build_graph_index.py) | Take `--dataset arch`. Default output folders are `faiss_arch_clip_index/` and `faiss_arch_graph_index/`. |
+| [show_examples.py](show_examples.py), [evaluate.py](evaluate.py) | Take `--index-set pathvqa\|arch\|both`, or explicit lists of folders in `--vector-store-path` / `--graph-index-path`. |
+| [show_graph_examples.py](show_graph_examples.py) | Takes several folders in `--graph-index-path`. |
+
+## Running
+
+```bash
+# 1. Download (needs ~6 GB for the zips + ~6 GB extracted; zips are removed afterwards)
+python download_arch.py                     # both subsets -> data/arch
+python download_arch.py --subsets pubmed    # only the 0.5 GB PubMed subset
+python download_arch.py --arch-dir /path/to/arch   # elsewhere (then pass --arch-dir or set ARCH_DIR later too)
+
+# 1b. Remove ARCH copies of PathVQA test images (before indexing)
+python dedup_arch.py --dry-run              # report only: check data/arch/duplicates_review.png
+python dedup_arch.py                        # move the flagged images out
+
+# 2. Index ARCH with both pipelines
+python build_index.py --dataset arch                 # CLIP -> faiss_arch_clip_index/
+python build_graph_index.py --dataset arch           # graphs -> faiss_arch_graph_index/ (GPU; resumable)
+python build_graph_index.py --dataset arch --max-images 50   # quick test first
+
+# 3. Retrieve from PathVQA only, ARCH only, or both
+python show_examples.py retrieval --retriever clip  --index-set both --test-idx 0
+python show_graph_examples.py --test-idx 0 --graph-index-path faiss_pathvqa_graph_index faiss_arch_graph_index
+python evaluate.py --retriever clip       --index-set arch --k 5 --output results/eval_clip_arch_k5.json
+python evaluate.py --retriever graph      --index-set both --k 5 --output results/eval_graph_both_k5.json
+python evaluate.py --retriever clip_graph --index-set both --k 5 --output results/eval_clip_graph_both_k5.json
+```
+
+## How searching both works
+
+When several index folders are given, they are loaded and merged into one FAISS index (LangChain's `merge_from`), so one search ranks PathVQA and ARCH images together.
+
+- **CLIP:** both indexes use the same CLIP model, so their scores are directly comparable.
+- **Graph:** the graph indexes must be built with the same graph settings (`graph_config.json`), so fingerprints and FGW distances are comparable. `GraphRetriever` refuses to merge indexes whose settings differ. Build ARCH with the same `--points-per-side`, `--max-nodes`, `--max-side` and model flags you used for PathVQA.
+- **clip_graph:** the CLIP shortlist can contain images from both datasets. Each one is matched to its graph entry and re-ranked by FGW.
+- **Index balance:** the PathVQA CLIP index has one entry per question (about 7.6 per image), while ARCH has one per image. In a merged CLIP search this means PathVQA fills more of the top-k with repeats of the same image. The graph indexes have one entry per image for both datasets.
+- **Evaluation output:** `evaluate.py --output` records which indexes were used. The `train_` / `arch_` prefix of each `retrieved_ids` entry shows which dataset it came from.
+
+## Removing overlap with the PathVQA test set
+
+PathVQA's images were taken from pathology textbooks and the PEIR library, and ARCH's books subset is also from pathology textbooks. If the same figure is in both, searching ARCH could return a PathVQA test image itself, along with a caption that may contain the answer. That would make RAG accuracy look better than it really is. [dedup_arch.py](dedup_arch.py) removes such images before indexing.
+
+**How duplicates are found.** Every ARCH image is compared with every unique PathVQA test image (`--splits test validation` also protects the validation split). An ARCH image is flagged if either check matches:
+- **Perceptual hash (pHash):** 64-bit hashes differ in at most `--phash-max` bits (default 8). This catches the same picture after resizing or re-compression.
+- **CLIP cosine:** cosine similarity is at least `--clip-min` (default 0.95). This also catches cropped or lightly edited copies. Different pathology images can still look alike to CLIP, so check this threshold with the review sheet.
+
+**What "remove" means.** Flagged images are moved, not deleted, to `<arch_dir>/<subset>_set/images/removed_duplicates/`. The ARCH loader then skips them and reports how many it skipped. `python dedup_arch.py --restore` moves them back.
+
+**Outputs** (in `data/arch/`):
+- `duplicates_report.csv`: each flagged ARCH image, plus borderline ones (cosine ≥ `--review-min`, default 0.90). For each, it lists the closest PathVQA test row, the cosine, the pHash bit difference, whether it was flagged, and its caption.
+- `duplicates_review.png`: the first 40 pairs side by side (ARCH | PathVQA), most similar first.
+- The script also prints the median and 99th percentile of each ARCH image's best cosine, to help pick `--clip-min`.
+
+**Suggested workflow:**
+1. Run `--dry-run` and look at the review sheet. If pairs below the CLIP threshold are real duplicates, lower `--clip-min`. If flagged pairs are different images, raise it.
+2. Run without `--dry-run`.
+3. If the ARCH indexes were already built, refresh them. `build_index.py --dataset arch --overwrite` re-embeds with CLIP. `build_graph_index.py --dataset arch` (no `--overwrite`) rebuilds the FAISS entries from the remaining images and reuses the existing graphs, so SAM 2 does not run again.
+
+## What was tested
+
+- **Archive layout:** read from the real zip files (via HTTP range requests, without downloading them in full). The download script was not run in full; its resume logic is untested.
+- **ARCH loading:** `load_arch_records` and image loading tested on the real `captions.json` files plus 5 real images from each subset.
+- **Merged retrieval:** tested with real FAISS on mock graph indexes for PathVQA and ARCH. This covered fingerprint search across both, `clip_graph` mapping of PathVQA rows and ARCH ids, skipping ids missing from the graph index, and refusing indexes with different settings.
+- **Not run:** SAM 2, DINOv3, CLIP and MedGemma.
+- **`dedup_arch.py`:** tested on real ARCH images against a mock PathVQA test split. The split held a half-size, JPEG re-encoded copy of one ARCH image, a duplicate row of it, and unrelated images. pHash distance was 0 bits for the copy and 28 bits between two different ARCH images. The dry run moved nothing, the real run removed exactly that image, the loader skipped it, and `--restore` brought it back. CLIP was replaced by a pixel embedding in this test, so the default `--clip-min` of 0.95 has not been calibrated on real CLIP scores.
