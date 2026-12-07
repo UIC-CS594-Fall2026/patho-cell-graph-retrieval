@@ -10,6 +10,7 @@ Usage:
     python show_examples.py retrieval --test-idx 0 --k 5
     python show_examples.py rag --k 10                  # random test row
     python show_examples.py rag --test-idx 42 --save-dir figures
+    python show_examples.py retrieval --retriever graph   # entity-graph retrieval
 """
 
 import argparse
@@ -20,13 +21,12 @@ import matplotlib.pyplot as plt
 
 from rag_common import (
     DEFAULT_MEDGEMMA_PATH,
-    DEFAULT_VECTOR_STORE_PATH,
+    add_retriever_args,
+    build_retrieve_fn,
     get_dataset,
     get_train_image_by_id,
     load_medgemma,
-    load_vector_store,
     multimodal_rag_pipeline,
-    retrieve_multimodal,
 )
 
 
@@ -41,7 +41,7 @@ def show_or_save(fig, save_dir, filename):
         plt.show()
 
 
-def show_retrieval_example(vector_store, test_idx, k, save_dir):
+def show_retrieval_example(retrieve_fn, test_idx, k, save_dir):
     ds = get_dataset()
     test_sample = ds["test"][test_idx]
     test_image = test_sample["image"]
@@ -53,7 +53,7 @@ def show_retrieval_example(vector_store, test_idx, k, save_dir):
     print(f"Ground-truth answer: {test_answer}")
 
     # Use the test image as query for image-to-image retrieval
-    retrieved_docs = retrieve_multimodal(vector_store, test_image, k=k, mode="image")
+    retrieved_docs = retrieve_fn(test_image, k)
 
     # Show query image
     fig = plt.figure(figsize=(4, 4))
@@ -83,7 +83,10 @@ def show_retrieval_example(vector_store, test_idx, k, save_dir):
         ax.axis("off")
         pred_q = doc.metadata.get("question", "")
         pred_a = doc.metadata.get("answer", "")
-        ax.set_title(f"Top {idx + 1}\nQ: {pred_q[:40]}\nA: {pred_a[:40]}", fontsize=9)
+        title = f"Top {idx + 1}"
+        if "fgw_distance" in doc.metadata:
+            title += f" (FGW {doc.metadata['fgw_distance']:.3f})"
+        ax.set_title(f"{title}\nQ: {pred_q[:40]}\nA: {pred_a[:40]}", fontsize=9)
 
     for j in range(len(image_results), len(axes)):
         axes[j].axis("off")
@@ -95,12 +98,12 @@ def show_retrieval_example(vector_store, test_idx, k, save_dir):
         print(f"  - {doc.metadata['image_id']} | Q: {doc.metadata['question']} | A: {doc.metadata['answer']}")
 
 
-def show_rag_example(vector_store, pipe, test_idx, k, save_dir):
+def show_rag_example(retrieve_fn, pipe, test_idx, k, save_dir):
     ds = get_dataset()
     test_row = ds["test"][test_idx]
 
     predicted_answer, retrieved_docs = multimodal_rag_pipeline(
-        pipe, vector_store, test_row["image"], test_row["question"], k=k
+        pipe, retrieve_fn, test_row["image"], test_row["question"], k=k
     )
 
     fig = plt.figure(figsize=(4, 4))
@@ -125,22 +128,22 @@ def main():
                         help="Test split row to use (default: 0 for retrieval, random for rag).")
     parser.add_argument("--k", type=int, default=None,
                         help="Number of train images to retrieve (default: 5 for retrieval, 10 for rag).")
-    parser.add_argument("--vector-store-path", default=DEFAULT_VECTOR_STORE_PATH)
+    add_retriever_args(parser)
     parser.add_argument("--medgemma-path", default=DEFAULT_MEDGEMMA_PATH)
     parser.add_argument("--save-dir", default=None,
                         help="Save figures here instead of opening a window.")
     args = parser.parse_args()
 
-    vector_store = load_vector_store(args.vector_store_path)
+    retrieve_fn = build_retrieve_fn(args)
     n_test = len(get_dataset()["test"])
 
     if args.mode == "retrieval":
         test_idx = args.test_idx if args.test_idx is not None else 0
-        show_retrieval_example(vector_store, test_idx, args.k or 5, args.save_dir)
+        show_retrieval_example(retrieve_fn, test_idx, args.k or 5, args.save_dir)
     else:
         test_idx = args.test_idx if args.test_idx is not None else random.randrange(n_test)
         pipe = load_medgemma(args.medgemma_path)
-        show_rag_example(vector_store, pipe, test_idx, args.k or 10, args.save_dir)
+        show_rag_example(retrieve_fn, pipe, test_idx, args.k or 10, args.save_dir)
 
 
 if __name__ == "__main__":

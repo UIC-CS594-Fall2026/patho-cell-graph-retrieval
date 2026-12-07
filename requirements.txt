@@ -13,6 +13,11 @@ python-dotenv
 matplotlib
 scikit-learn
 
+# Entity-graph retrieval (build_graph_index.py, show_graph_examples.py, --retriever graph)
+scipy
+POT
+git+https://github.com/facebookresearch/sam2.git
+
 # Installed in the notebook but not used by the scripts (PDF processing / agents)
 pymupdf
 langgraph

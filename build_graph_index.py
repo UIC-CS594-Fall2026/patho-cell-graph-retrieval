@@ -1,0 +1,145 @@
+"""Build entity graphs for the PathVQA train images and store their fingerprints in FAISS.
+
+The train split has one row per question, and many rows share the same image, so
+images are de-duplicated (by content hash) and each unique image gets one graph.
+Every Q/A pair of that image is kept in the FAISS metadata.
+
+SAM 2 is slow, so graphs are checkpointed to <index>/graphs.pkl as they are
+built. Re-running the script resumes where it stopped.
+
+Usage:
+    python build_graph_index.py                      # all unique train images
+    python build_graph_index.py --max-images 200     # quick subset
+    python build_graph_index.py --points-per-side 16 # faster, fewer small objects
+"""
+
+import argparse
+import hashlib
+import os
+import shutil
+
+from datasets import Image as HFImage
+from langchain_community.vectorstores import FAISS
+from tqdm.auto import tqdm
+
+from graph_common import (
+    DEFAULT_GRAPH_INDEX_PATH,
+    GraphConfig,
+    graph_fingerprint,
+    image_to_graph,
+    load_graphs,
+    precomputed_embeddings,
+    save_graphs,
+)
+from rag_common import get_dataset, get_train_image_by_id
+
+
+def group_train_images(train_split):
+    """Return unique images in order of first appearance, each with all its Q/A rows."""
+    raw = train_split.cast_column("image", HFImage(decode=False))
+    groups = {}
+    for i, row in enumerate(tqdm(raw, desc="Grouping train rows by image", unit="row")):
+        image = row["image"]
+        image_bytes = image["bytes"]
+        if image_bytes is None:
+            with open(image["path"], "rb") as f:
+                image_bytes = f.read()
+        key = hashlib.md5(image_bytes).hexdigest()
+
+        if key not in groups:
+            groups[key] = {"image_id": f"train_{i}", "rows": [], "qa_pairs": []}
+        groups[key]["rows"].append(i)
+        groups[key]["qa_pairs"].append({
+            "question": str(row.get("question", "")).strip(),
+            "answer": str(row.get("answer", "")).strip(),
+        })
+    return list(groups.values())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--index-path", default=DEFAULT_GRAPH_INDEX_PATH)
+    parser.add_argument("--max-images", type=int, default=None,
+                        help="Only process the first N unique train images (default: all).")
+    parser.add_argument("--checkpoint-every", type=int, default=25)
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Delete the existing index and graphs and start from scratch.")
+    defaults = GraphConfig()
+    parser.add_argument("--sam-model-id", default=defaults.sam_model_id)
+    parser.add_argument("--dino-model-id", default=defaults.dino_model_id)
+    parser.add_argument("--points-per-side", type=int, default=defaults.points_per_side)
+    parser.add_argument("--max-nodes", type=int, default=defaults.max_nodes)
+    parser.add_argument("--max-side", type=int, default=defaults.max_side)
+    args = parser.parse_args()
+
+    if args.overwrite and os.path.isdir(args.index_path):
+        shutil.rmtree(args.index_path)
+    os.makedirs(args.index_path, exist_ok=True)
+
+    cfg = GraphConfig(
+        sam_model_id=args.sam_model_id,
+        dino_model_id=args.dino_model_id,
+        points_per_side=args.points_per_side,
+        max_nodes=args.max_nodes,
+        max_side=args.max_side,
+    )
+    if os.path.exists(os.path.join(args.index_path, "graph_config.json")):
+        saved = GraphConfig.load(args.index_path)
+        if saved != cfg:
+            raise SystemExit(
+                f"{args.index_path} was built with different settings:\n  {saved}\n"
+                "Use the same settings to resume, or pass --overwrite to rebuild."
+            )
+    cfg.save(args.index_path)
+
+    groups = group_train_images(get_dataset()["train"])
+    print(f"{len(groups)} unique images in the train split")
+    if args.max_images is not None:
+        groups = groups[:args.max_images]
+
+    graphs = load_graphs(args.index_path)
+    todo = [g for g in groups if g["image_id"] not in graphs]
+    print(f"{len(graphs)} graphs already built, {len(todo)} to go")
+
+    for n_done, group in enumerate(tqdm(todo, desc="SAM 2 + DINOv3 graphs", unit="image"), start=1):
+        try:
+            image = get_train_image_by_id(group["image_id"])
+            graphs[group["image_id"]] = image_to_graph(image, cfg)
+        except Exception as e:
+            print(f"Error building graph for {group['image_id']}: {e}")
+        if n_done % args.checkpoint_every == 0:
+            save_graphs(graphs, args.index_path)
+    save_graphs(graphs, args.index_path)
+
+    # Fingerprints -> FAISS (one entry per unique image)
+    text_embeddings, metadatas = [], []
+    for group in groups:
+        graph = graphs.get(group["image_id"])
+        if graph is None:
+            continue
+        text_embeddings.append((f"[Graph: {group['image_id']}]", graph_fingerprint(graph, cfg)))
+        metadatas.append({
+            "source": "path-vqa",
+            "split": "train",
+            "type": "image",
+            "image_id": group["image_id"],
+            "rows": group["rows"],
+            "num_nodes": int(len(graph["centroids"])),
+            "num_edges": int(len(graph["edges"])),
+            # First Q/A for compatibility with the CLIP baseline; all of them in qa_pairs
+            "question": group["qa_pairs"][0]["question"],
+            "answer": group["qa_pairs"][0]["answer"],
+            "qa_pairs": group["qa_pairs"],
+        })
+
+    vector_store = FAISS.from_embeddings(
+        text_embeddings=text_embeddings,
+        embedding=precomputed_embeddings(),
+        metadatas=metadatas,
+    )
+    vector_store.save_local(args.index_path)
+    print(f"Saved {len(metadatas)} graph fingerprints to {args.index_path}")
+
+
+if __name__ == "__main__":
+    main()

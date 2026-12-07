@@ -23,11 +23,19 @@ DEFAULT_MEDGEMMA_PATH = "../google/medgemma-4b-it"
 
 
 # ---------------------------------------------------------------------------
-# CLIP embedding model
+# CLIP embedding model (loaded on first use)
 # ---------------------------------------------------------------------------
-clip_model = CLIPModel.from_pretrained(CLIP_MODEL_ID)
-clip_processor = CLIPProcessor.from_pretrained(CLIP_MODEL_ID)
-clip_model.eval()
+_clip = None
+
+
+def get_clip():
+    global _clip
+    if _clip is None:
+        clip_model = CLIPModel.from_pretrained(CLIP_MODEL_ID)
+        clip_processor = CLIPProcessor.from_pretrained(CLIP_MODEL_ID)
+        clip_model.eval()
+        _clip = (clip_model, clip_processor)
+    return _clip
 
 
 def _normalize_clip_output(output):
@@ -56,6 +64,7 @@ def embed_image(image_data):
     else:  # If PIL Image
         image = image_data
 
+    clip_model, clip_processor = get_clip()
     inputs = clip_processor(images=image, return_tensors="pt")
     with torch.no_grad():
         output = clip_model.get_image_features(**inputs)
@@ -64,6 +73,7 @@ def embed_image(image_data):
 
 def embed_text(text):
     """Embed text using CLIP."""
+    clip_model, clip_processor = get_clip()
     inputs = clip_processor(
         text=text,
         return_tensors="pt",
@@ -148,6 +158,32 @@ def retrieve_multimodal(vector_store, query, k=5, mode="text"):
     return vector_store.similarity_search_by_vector(embedding=query_embedding, k=k)
 
 
+def add_retriever_args(parser):
+    """Command-line options shared by show_examples.py and evaluate.py."""
+    parser.add_argument("--retriever", choices=["clip", "graph"], default="clip",
+                        help="clip: CLIP image embeddings (baseline). graph: SAM 2 + DINOv3 entity graphs.")
+    parser.add_argument("--vector-store-path", default=DEFAULT_VECTOR_STORE_PATH,
+                        help="CLIP index folder (--retriever clip).")
+    parser.add_argument("--graph-index-path", default="faiss_pathvqa_graph_index",
+                        help="Graph index folder (--retriever graph).")
+    parser.add_argument("--shortlist", type=int, default=50,
+                        help="Fingerprint shortlist size re-ranked with FGW (--retriever graph).")
+    parser.add_argument("--alpha", type=float, default=0.5,
+                        help="FGW trade-off: 0 = node features only, 1 = graph structure only.")
+
+
+def build_retrieve_fn(args):
+    """Return retrieve(image, k) -> list of Documents for the chosen retriever."""
+    if args.retriever == "clip":
+        vector_store = load_vector_store(args.vector_store_path)
+        return lambda image, k: retrieve_multimodal(vector_store, to_rgb(image), k=k, mode="image")
+
+    from graph_common import GraphRetriever
+
+    retriever = GraphRetriever(args.graph_index_path)
+    return lambda image, k: retriever.retrieve(to_rgb(image), k=k, shortlist=args.shortlist, alpha=args.alpha)
+
+
 # ---------------------------------------------------------------------------
 # MedGemma RAG pipeline
 # ---------------------------------------------------------------------------
@@ -177,9 +213,13 @@ def create_medgemma_messages(test_image, question, retrieved_docs):
 
         content.append({"type": "text", "text": f"Reference image {i} ({image_id}):"})
         content.append({"type": "image", "image": retrieved_image})
+        # Graph index entries are unique images carrying all their Q/A pairs
+        qa_pairs = doc.metadata.get("qa_pairs") or [
+            {"question": doc.metadata["question"], "answer": doc.metadata["answer"]}
+        ]
         content.append({
             "type": "text",
-            "text": f"Question: {doc.metadata['question']}\nAnswer: {doc.metadata['answer']}",
+            "text": "\n".join(f"Question: {qa['question']}\nAnswer: {qa['answer']}" for qa in qa_pairs),
         })
 
     # Query: test image and question
@@ -197,10 +237,10 @@ def create_medgemma_messages(test_image, question, retrieved_docs):
     return [{"role": "user", "content": content}]
 
 
-def multimodal_rag_pipeline(pipe, vector_store, test_image, question, k=10, max_new_tokens=200):
+def multimodal_rag_pipeline(pipe, retrieve_fn, test_image, question, k=10, max_new_tokens=200):
     """Retrieve k similar train images and answer the question about the test image."""
     test_image = to_rgb(test_image)
-    retrieved_docs = retrieve_multimodal(vector_store, test_image, k=k, mode="image")
+    retrieved_docs = retrieve_fn(test_image, k)
     messages = create_medgemma_messages(test_image, question, retrieved_docs)
 
     output = pipe(text=messages, max_new_tokens=max_new_tokens)

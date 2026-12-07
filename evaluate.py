@@ -3,6 +3,7 @@
 Usage:
     python evaluate.py --subset-size 50 --k 10
     python evaluate.py --subset-size 200 --output results/eval_k10.json
+    python evaluate.py --retriever graph --k 5 --output results/eval_graph_k5.json
 """
 
 import argparse
@@ -13,10 +14,10 @@ from tqdm.auto import tqdm
 
 from rag_common import (
     DEFAULT_MEDGEMMA_PATH,
-    DEFAULT_VECTOR_STORE_PATH,
+    add_retriever_args,
+    build_retrieve_fn,
     get_dataset,
     load_medgemma,
-    load_vector_store,
     multimodal_rag_pipeline,
 )
 
@@ -25,14 +26,14 @@ def normalize_answer(text):
     return " ".join(str(text).lower().strip().replace(".", "").split())
 
 
-def evaluate(pipe, vector_store, subset_size, k):
+def evaluate(pipe, retrieve_fn, subset_size, k):
     test_split = get_dataset()["test"]
     results = []
 
     for test_idx in tqdm(range(min(subset_size, len(test_split))), desc="Testing subset", unit="case"):
         test_row = test_split[test_idx]
         predicted_answer, retrieved_docs = multimodal_rag_pipeline(
-            pipe, vector_store, test_row["image"], test_row["question"], k=k
+            pipe, retrieve_fn, test_row["image"], test_row["question"], k=k
         )
 
         ground_truth = str(test_row.get("answer", test_row.get("answers", ""))).strip()
@@ -56,15 +57,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--subset-size", type=int, default=50)
     parser.add_argument("--k", type=int, default=10)
-    parser.add_argument("--vector-store-path", default=DEFAULT_VECTOR_STORE_PATH)
+    add_retriever_args(parser)
     parser.add_argument("--medgemma-path", default=DEFAULT_MEDGEMMA_PATH)
     parser.add_argument("--output", default=None, help="Optional JSON file to write per-case results to.")
     args = parser.parse_args()
 
-    vector_store = load_vector_store(args.vector_store_path)
+    retrieve_fn = build_retrieve_fn(args)
     pipe = load_medgemma(args.medgemma_path)
 
-    results = evaluate(pipe, vector_store, args.subset_size, args.k)
+    results = evaluate(pipe, retrieve_fn, args.subset_size, args.k)
 
     exact_match_accuracy = sum(r["correct"] for r in results) / len(results)
     print(f"Subset size: {len(results)}")
@@ -82,6 +83,9 @@ def main():
             json.dump({
                 "subset_size": len(results),
                 "k": args.k,
+                "retriever": args.retriever,
+                "shortlist": args.shortlist if args.retriever == "graph" else None,
+                "alpha": args.alpha if args.retriever == "graph" else None,
                 "exact_match_accuracy": exact_match_accuracy,
                 "results": results,
             }, f, indent=2)
