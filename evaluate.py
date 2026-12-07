@@ -4,6 +4,7 @@ Usage:
     python evaluate.py --subset-size 50 --k 10
     python evaluate.py --subset-size 200 --output results/eval_k10.json
     python evaluate.py --retriever graph --k 5 --output results/eval_graph_k5.json
+    python evaluate.py --retriever clip_graph --k 5 --output results/eval_clip_graph_k5.json
 """
 
 import argparse
@@ -84,8 +85,8 @@ def main():
                 "subset_size": len(results),
                 "k": args.k,
                 "retriever": args.retriever,
-                "shortlist": args.shortlist if args.retriever == "graph" else None,
-                "alpha": args.alpha if args.retriever == "graph" else None,
+                "shortlist": args.shortlist if args.retriever != "clip" else None,
+                "alpha": args.alpha if args.retriever != "clip" else None,
                 "exact_match_accuracy": exact_match_accuracy,
                 "results": results,
             }, f, indent=2)

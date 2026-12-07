@@ -56,7 +56,17 @@ The retrieval design below is the project author's idea; Claude (Claude Code) wr
 | [graph_common.py](graph_common.py) | The steps above, model loading and `GraphRetriever`. |
 | [build_graph_index.py](build_graph_index.py) | Builds graphs for the PathVQA train images and stores the fingerprints in FAISS. |
 | [show_graph_examples.py](show_graph_examples.py) | Draws the query graph and the top-k retrieved graphs over their images, with FGW distances. |
-| [show_examples.py](show_examples.py), [evaluate.py](evaluate.py) | Now take `--retriever clip` (default, the baseline) or `--retriever graph`. |
+| [show_examples.py](show_examples.py), [evaluate.py](evaluate.py) | Now take `--retriever clip` (default, the baseline), `--retriever graph` or `--retriever clip_graph`. |
+
+### Retriever options
+
+| `--retriever` | Shortlist from | Final ranking | Needs |
+|---|---|---|---|
+| `clip` | CLIP image embedding (FAISS) | CLIP similarity | `faiss_pathvqa_index_baseline/` |
+| `graph` | Graph fingerprint (FAISS) | FGW distance | `faiss_pathvqa_graph_index/` |
+| `clip_graph` | CLIP image embedding (FAISS) | FGW distance | both indexes |
+
+`clip_graph` combines the two (the author chose this design): CLIP finds images that look similar, then FGW orders them by how their entities are arranged. The CLIP index has one entry per question (about 7.6 per image), so it fetches `10 × shortlist` CLIP entries, merges entries of the same image, and re-ranks the first `--shortlist` unique images. Images missing from the graph index (e.g. after a `--max-images` build) are skipped. Each result records `candidate_rank` (its CLIP rank) and `fgw_distance`.
 
 ### Train-set handling
 
@@ -95,10 +105,11 @@ python show_examples.py retrieval --retriever graph --test-idx 0 --k 5
 python show_examples.py rag --retriever graph --k 5
 python evaluate.py --retriever graph --k 5 --subset-size 50 --output results/eval_graph_k5.json
 python evaluate.py --retriever clip  --k 5 --subset-size 50 --output results/eval_clip_k5.json
+python evaluate.py --retriever clip_graph --k 5 --subset-size 50 --output results/eval_clip_graph_k5.json
 ```
 
-Graph retriever options (for `show_examples.py`, `evaluate.py` and `show_graph_examples.py`):
-- `--shortlist N`: how many fingerprint matches are re-ranked with FGW (default 50).
+Graph retriever options (`graph` and `clip_graph`, in `show_examples.py` and `evaluate.py`; `show_graph_examples.py` takes `--shortlist`, `--alpha` and `--graph-index-path` for the `graph` retriever):
+- `--shortlist N`: how many unique images are re-ranked with FGW (default 50).
 - `--alpha A`: FGW balance between node features (0) and structure (1) (default 0.5).
 - `--graph-index-path`: index folder (default `faiss_pathvqa_graph_index`).
 

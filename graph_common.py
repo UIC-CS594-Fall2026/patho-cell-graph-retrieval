@@ -396,3 +396,43 @@ class GraphRetriever:
 
         docs = [doc for _, doc in scored[:k]]
         return (docs, query_graph) if return_query_graph else docs
+
+    def _docs_by_train_row(self):
+        """Map every train row index to the graph-index Document of its (de-duplicated) image."""
+        if not hasattr(self, "_row_map"):
+            self._row_map = {}
+            for doc_id in self.vector_store.index_to_docstore_id.values():
+                doc = self.vector_store.docstore.search(doc_id)
+                for row in doc.metadata["rows"]:
+                    self._row_map[row] = doc
+        return self._row_map
+
+    def rerank_candidates(self, image, candidate_rows, k=10, shortlist=50, alpha=0.5):
+        """Re-rank externally shortlisted train rows (e.g. from CLIP) by FGW distance.
+
+        candidate_rows: train row indices, best first. Rows of the same image are merged,
+        and images missing from the graph index (e.g. a --max-images build) are skipped.
+        """
+        from langchain_core.documents import Document
+
+        row_map = self._docs_by_train_row()
+        candidates, seen = [], set()
+        for rank, row in enumerate(candidate_rows, start=1):
+            doc = row_map.get(row)
+            if doc is None or doc.metadata["image_id"] in seen:
+                continue
+            seen.add(doc.metadata["image_id"])
+            candidates.append((rank, doc))
+            if len(candidates) == max(shortlist, k):
+                break
+
+        query_graph = image_to_graph(image, self.cfg)
+        scored = []
+        for candidate_rank, doc in candidates:
+            dist = fgw_distance(query_graph, self.graphs[doc.metadata["image_id"]], alpha=alpha)
+            scored.append((dist, Document(page_content=doc.page_content,
+                                          metadata={**doc.metadata,
+                                                    "candidate_rank": candidate_rank,
+                                                    "fgw_distance": dist})))
+        scored.sort(key=lambda item: item[0])
+        return [doc for _, doc in scored[:k]]

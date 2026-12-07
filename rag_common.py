@@ -160,14 +160,16 @@ def retrieve_multimodal(vector_store, query, k=5, mode="text"):
 
 def add_retriever_args(parser):
     """Command-line options shared by show_examples.py and evaluate.py."""
-    parser.add_argument("--retriever", choices=["clip", "graph"], default="clip",
-                        help="clip: CLIP image embeddings (baseline). graph: SAM 2 + DINOv3 entity graphs.")
+    parser.add_argument("--retriever", choices=["clip", "graph", "clip_graph"], default="clip",
+                        help="clip: CLIP image embeddings (baseline). graph: SAM 2 + DINOv3 entity graphs, "
+                             "shortlisted by graph fingerprint. clip_graph: shortlisted by CLIP, "
+                             "re-ranked by graph FGW distance.")
     parser.add_argument("--vector-store-path", default=DEFAULT_VECTOR_STORE_PATH,
                         help="CLIP index folder (--retriever clip).")
     parser.add_argument("--graph-index-path", default="faiss_pathvqa_graph_index",
                         help="Graph index folder (--retriever graph).")
     parser.add_argument("--shortlist", type=int, default=50,
-                        help="Fingerprint shortlist size re-ranked with FGW (--retriever graph).")
+                        help="Number of unique images re-ranked with FGW (graph / clip_graph).")
     parser.add_argument("--alpha", type=float, default=0.5,
                         help="FGW trade-off: 0 = node features only, 1 = graph structure only.")
 
@@ -181,7 +183,20 @@ def build_retrieve_fn(args):
     from graph_common import GraphRetriever
 
     retriever = GraphRetriever(args.graph_index_path)
-    return lambda image, k: retriever.retrieve(to_rgb(image), k=k, shortlist=args.shortlist, alpha=args.alpha)
+    if args.retriever == "graph":
+        return lambda image, k: retriever.retrieve(to_rgb(image), k=k, shortlist=args.shortlist, alpha=args.alpha)
+
+    # clip_graph: CLIP shortlist, FGW re-rank. The CLIP index has one entry per question
+    # (~7.6 per image), so fetch extra rows to still get `shortlist` unique images.
+    vector_store = load_vector_store(args.vector_store_path)
+
+    def retrieve_clip_graph(image, k):
+        image = to_rgb(image)
+        clip_docs = retrieve_multimodal(vector_store, image, k=10 * max(args.shortlist, k), mode="image")
+        rows = [doc.metadata["index"] for doc in clip_docs]
+        return retriever.rerank_candidates(image, rows, k=k, shortlist=args.shortlist, alpha=args.alpha)
+
+    return retrieve_clip_graph
 
 
 # ---------------------------------------------------------------------------
