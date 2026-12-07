@@ -17,9 +17,11 @@ Usage:
     python build_graph_index.py --max-images 200     # quick subset
     python build_graph_index.py --points-per-side 16 # faster, fewer small objects
     python build_graph_index.py --points-per-batch 16 # less GPU/CPU memory, same masks
+    python build_graph_index.py --workers 4          # 4 processes share the GPU (~2 GB each)
 """
 
 import argparse
+import glob
 import hashlib
 import os
 import shutil
@@ -30,6 +32,7 @@ from tqdm.auto import tqdm
 
 from graph_common import (
     DEFAULT_GRAPH_INDEX_PATH,
+    LAST_TIMINGS,
     GraphConfig,
     get_device,
     graph_fingerprint,
@@ -71,6 +74,51 @@ def group_train_images(train_split):
     return items
 
 
+WORKER_FILE = "graphs.worker{}.pkl"
+
+
+def build_graphs(todo, cfg, index_path, checkpoint_every, worker_id=None, arch_dir=None, threads=None):
+    """Build graphs for `todo` and save them. In a worker process, saves to its own file."""
+    if worker_id is not None:  # fresh spawned process
+        import torch
+
+        set_arch_dir(arch_dir)
+        if threads:
+            torch.set_num_threads(threads)
+    filename = WORKER_FILE.format(worker_id) if worker_id is not None else "graphs.pkl"
+    graphs = load_graphs(index_path, filename)
+    timings = {"sam": 0.0, "dino": 0.0, "graph": 0.0}
+
+    bar = tqdm(todo, desc="SAM 2 + DINOv3 graphs" if worker_id is None else f"worker {worker_id}",
+               unit="image", position=worker_id or 0)
+    for n_done, item in enumerate(bar, start=1):
+        try:
+            image = get_image_by_id(item["image_id"])
+            graphs[item["image_id"]] = image_to_graph(image, cfg)
+            for stage in timings:
+                timings[stage] += LAST_TIMINGS[stage]
+            bar.set_postfix({f"{k}_s": f"{v / n_done:.2f}" for k, v in timings.items()})
+        except Exception as e:
+            print(f"Error building graph for {item['image_id']}: {e}")
+        if n_done % checkpoint_every == 0:
+            save_graphs(graphs, index_path, filename)
+    save_graphs(graphs, index_path, filename)
+    return graphs
+
+
+def merge_worker_files(index_path):
+    """Fold graphs saved by worker processes into graphs.pkl and remove the worker files."""
+    graphs = load_graphs(index_path)
+    worker_files = sorted(glob.glob(os.path.join(index_path, WORKER_FILE.format("*"))))
+    for path in worker_files:
+        graphs.update(load_graphs(index_path, os.path.basename(path)))
+    if worker_files:
+        save_graphs(graphs, index_path)
+        for path in worker_files:
+            os.remove(path)
+    return graphs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", choices=["pathvqa", "arch"], default="pathvqa")
@@ -91,6 +139,11 @@ def main():
     parser.add_argument("--max-side", type=int, default=defaults.max_side)
     parser.add_argument("--points-per-batch", type=int, default=defaults.points_per_batch,
                         help="SAM 2 prompts decoded at once; lower it if memory runs out.")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Processes sharing the GPU, each with its own SAM 2 + DINOv3 (~2 GB). "
+                             "Overlaps one worker's CPU post-processing with another's GPU work.")
+    parser.add_argument("--no-bf16", action="store_true",
+                        help="Run SAM 2 in float32 instead of bfloat16 (slower).")
     parser.add_argument("--allow-cpu", action="store_true",
                         help="Run even without a GPU (very slow, needs a lot of RAM).")
     args = parser.parse_args()
@@ -119,6 +172,7 @@ def main():
         max_nodes=args.max_nodes,
         max_side=args.max_side,
         points_per_batch=args.points_per_batch,
+        sam_bf16=not args.no_bf16,
     )
     if os.path.exists(os.path.join(args.index_path, "graph_config.json")):
         saved = GraphConfig.load(args.index_path)
@@ -138,19 +192,31 @@ def main():
     if args.max_images is not None:
         items = items[:args.max_images]
 
-    graphs = load_graphs(args.index_path)
+    graphs = merge_worker_files(args.index_path)  # also picks up an interrupted multi-worker run
     todo = [item for item in items if item["image_id"] not in graphs]
     print(f"{len(graphs)} graphs already built, {len(todo)} to go")
 
-    for n_done, item in enumerate(tqdm(todo, desc="SAM 2 + DINOv3 graphs", unit="image"), start=1):
-        try:
-            image = get_image_by_id(item["image_id"])
-            graphs[item["image_id"]] = image_to_graph(image, cfg)
-        except Exception as e:
-            print(f"Error building graph for {item['image_id']}: {e}")
-        if n_done % args.checkpoint_every == 0:
-            save_graphs(graphs, args.index_path)
-    save_graphs(graphs, args.index_path)
+    workers = max(1, min(args.workers, len(todo)))
+    if workers == 1:
+        graphs.update(build_graphs(todo, cfg, args.index_path, args.checkpoint_every))
+    else:
+        import torch.multiprocessing as mp
+
+        ctx = mp.get_context("spawn")  # CUDA cannot be shared with forked processes
+        threads = max(1, (os.cpu_count() or 1) // workers)
+        procs = [ctx.Process(target=build_graphs,
+                             args=(todo[w::workers], cfg, args.index_path, args.checkpoint_every,
+                                   w, args.arch_dir, threads))
+                 for w in range(workers)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join()
+        failed = [w for w, p in enumerate(procs) if p.exitcode != 0]
+        graphs = merge_worker_files(args.index_path)
+        if failed:
+            raise SystemExit(f"Workers {failed} failed; their finished graphs were kept. "
+                             "Re-run the same command to resume.")
 
     # Fingerprints -> FAISS (one entry per unique image)
     text_embeddings, metadatas = [], []

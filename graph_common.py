@@ -21,6 +21,7 @@ torch / transformers / sam2 are imported lazily so the graph maths can be used
 import json
 import os
 import pickle
+import time
 from dataclasses import asdict, dataclass, field
 
 import numpy as np
@@ -47,7 +48,10 @@ class GraphConfig:
     stability_score_thresh: float = 0.85
     # Prompts SAM 2 decodes at once. Only affects memory/speed, not the masks, so it is
     # ignored when checking that a resumed build uses the same settings.
-    points_per_batch: int = field(default=64, compare=False)
+    points_per_batch: int = field(default=256, compare=False)
+    # Run SAM 2 in bfloat16 (+ TF32) on CUDA, as the SAM 2 authors do. Faster; masks can
+    # differ very slightly from float32, so it is not part of the resume check.
+    sam_bf16: bool = field(default=True, compare=False)
     # Which masks become graph nodes (fractions of the image area)
     min_area_frac: float = 0.0002
     max_area_frac: float = 0.3
@@ -92,7 +96,13 @@ def get_sam_generator(cfg):
         from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
         from sam2.build_sam import build_sam2_hf
 
-        sam_model = build_sam2_hf(cfg.sam_model_id, device=get_device())
+        import torch
+
+        device = get_device()
+        if device == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        sam_model = build_sam2_hf(cfg.sam_model_id, device=device)
         _models[key] = SAM2AutomaticMaskGenerator(
             sam_model,
             points_per_side=cfg.points_per_side,
@@ -134,8 +144,10 @@ def segment_objects(image_np, cfg):
     import torch
 
     h, w = image_np.shape[:2]
-    with torch.inference_mode():
-        masks = get_sam_generator(cfg).generate(image_np)
+    generator = get_sam_generator(cfg)
+    use_bf16 = cfg.sam_bf16 and get_device() == "cuda"
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        masks = generator.generate(image_np)
 
     total = h * w
     kept = [m for m in masks
@@ -217,24 +229,33 @@ def delaunay_edges(centroids):
     return np.array(sorted(edges), dtype=np.int32).reshape(-1, 2)
 
 
+LAST_TIMINGS = {}  # seconds per stage for the last image_to_graph call
+
+
 def image_to_graph(image, cfg):
     """Run steps 1-3 on a PIL image. Returns the raw graph (what gets stored)."""
+    t0 = time.perf_counter()
     image = resize_max_side(image.convert("RGB"), cfg.max_side)
     image_np = np.asarray(image)
     h, w = image_np.shape[:2]
 
     masks = segment_objects(image_np, cfg)
+    t1 = time.perf_counter()
+    feats = describe_objects(image, masks, cfg).astype(np.float16)
+    t2 = time.perf_counter()
+
     centroids = np.zeros((len(masks), 2), dtype=np.float32)
     for i, m in enumerate(masks):
         ys, xs = np.nonzero(m)
         centroids[i] = (xs.mean() / w, ys.mean() / h)  # normalised (x, y) in [0, 1]
-
-    return {
-        "feats": describe_objects(image, masks, cfg).astype(np.float16),
+    graph = {
+        "feats": feats,
         "centroids": centroids,
         "areas": (masks.reshape(len(masks), -1).sum(1) / (h * w)).astype(np.float32),
         "edges": delaunay_edges(centroids),
     }
+    LAST_TIMINGS.update(sam=t1 - t0, dino=t2 - t1, graph=time.perf_counter() - t2)
+    return graph
 
 
 # ---------------------------------------------------------------------------
@@ -332,16 +353,16 @@ def fgw_distance(g1, g2, alpha=0.5):
 # ---------------------------------------------------------------------------
 # Index loading + retrieval (steps 6-7)
 # ---------------------------------------------------------------------------
-def save_graphs(graphs, folder):
+def save_graphs(graphs, folder, filename=GRAPHS_FILE):
     os.makedirs(folder, exist_ok=True)
-    tmp = os.path.join(folder, GRAPHS_FILE + ".tmp")
+    tmp = os.path.join(folder, filename + ".tmp")
     with open(tmp, "wb") as f:
         pickle.dump(graphs, f)
-    os.replace(tmp, os.path.join(folder, GRAPHS_FILE))
+    os.replace(tmp, os.path.join(folder, filename))
 
 
-def load_graphs(folder):
-    path = os.path.join(folder, GRAPHS_FILE)
+def load_graphs(folder, filename=GRAPHS_FILE):
+    path = os.path.join(folder, filename)
     if not os.path.exists(path):
         return {}
     with open(path, "rb") as f:
