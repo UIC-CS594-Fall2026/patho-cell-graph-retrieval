@@ -45,6 +45,9 @@ class GraphConfig:
     points_per_side: int = 32
     pred_iou_thresh: float = 0.7
     stability_score_thresh: float = 0.85
+    # Prompts SAM 2 decodes at once. Only affects memory/speed, not the masks, so it is
+    # ignored when checking that a resumed build uses the same settings.
+    points_per_batch: int = field(default=64, compare=False)
     # Which masks become graph nodes (fractions of the image area)
     min_area_frac: float = 0.0002
     max_area_frac: float = 0.3
@@ -83,7 +86,8 @@ def get_device():
 
 
 def get_sam_generator(cfg):
-    key = ("sam", cfg.sam_model_id, cfg.points_per_side, cfg.pred_iou_thresh, cfg.stability_score_thresh)
+    key = ("sam", cfg.sam_model_id, cfg.points_per_side, cfg.points_per_batch,
+           cfg.pred_iou_thresh, cfg.stability_score_thresh)
     if key not in _models:
         from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
         from sam2.build_sam import build_sam2_hf
@@ -92,6 +96,7 @@ def get_sam_generator(cfg):
         _models[key] = SAM2AutomaticMaskGenerator(
             sam_model,
             points_per_side=cfg.points_per_side,
+            points_per_batch=cfg.points_per_batch,
             pred_iou_thresh=cfg.pred_iou_thresh,
             stability_score_thresh=cfg.stability_score_thresh,
         )

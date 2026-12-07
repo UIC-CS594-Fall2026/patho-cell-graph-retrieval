@@ -11,6 +11,7 @@ Usage:
     python build_graph_index.py                      # all unique train images
     python build_graph_index.py --max-images 200     # quick subset
     python build_graph_index.py --points-per-side 16 # faster, fewer small objects
+    python build_graph_index.py --points-per-batch 16 # less GPU/CPU memory, same masks
 """
 
 import argparse
@@ -25,6 +26,7 @@ from tqdm.auto import tqdm
 from graph_common import (
     DEFAULT_GRAPH_INDEX_PATH,
     GraphConfig,
+    get_device,
     graph_fingerprint,
     image_to_graph,
     load_graphs,
@@ -70,7 +72,21 @@ def main():
     parser.add_argument("--points-per-side", type=int, default=defaults.points_per_side)
     parser.add_argument("--max-nodes", type=int, default=defaults.max_nodes)
     parser.add_argument("--max-side", type=int, default=defaults.max_side)
+    parser.add_argument("--points-per-batch", type=int, default=defaults.points_per_batch,
+                        help="SAM 2 prompts decoded at once; lower it if memory runs out.")
+    parser.add_argument("--allow-cpu", action="store_true",
+                        help="Run even without a GPU (very slow, needs a lot of RAM).")
     args = parser.parse_args()
+
+    device = get_device()
+    print(f"Device: {device}")
+    if device == "cpu" and not args.allow_cpu:
+        raise SystemExit(
+            "No GPU found, so SAM 2 would run on the CPU, which is extremely slow and can run out of "
+            "memory.\nCheck the GPU with `nvidia-smi` and "
+            "`python -c \"import torch; print(torch.cuda.is_available())\"`, "
+            "or pass --allow-cpu to run anyway."
+        )
 
     if args.overwrite and os.path.isdir(args.index_path):
         shutil.rmtree(args.index_path)
@@ -82,6 +98,7 @@ def main():
         points_per_side=args.points_per_side,
         max_nodes=args.max_nodes,
         max_side=args.max_side,
+        points_per_batch=args.points_per_batch,
     )
     if os.path.exists(os.path.join(args.index_path, "graph_config.json")):
         saved = GraphConfig.load(args.index_path)

@@ -75,7 +75,7 @@ pip install -r requirements.txt
 
 - **SAM 2** is installed from GitHub. On a machine without CUDA, `SAM2_BUILD_CUDA=0 pip install -r requirements.txt` skips the optional CUDA extension. The SAM 2 weights (`facebook/sam2.1-hiera-small`) download from Hugging Face on first use.
 - **DINOv3** weights (`facebook/dinov3-vits16-pretrain-lvd1689m`) are gated. Accept the license on the model's Hugging Face page, then put `HF_TOKEN=<your token>` in `.env`.
-- A GPU is strongly recommended. SAM 2 automatic mask generation runs about 1,000 point prompts per image at the default `--points-per-side 32`, which is very slow on a CPU. The device is picked automatically (CUDA → MPS → CPU).
+- A GPU is required by default: `build_graph_index.py` stops if PyTorch can't see a GPU (pass `--allow-cpu` to override). Before a long run, check the GPU with `nvidia-smi` and `python -c "import torch; print(torch.cuda.is_available())"`. SAM 2 automatic mask generation runs about 1,000 point prompts per image at the default `--points-per-side 32`, which is very slow and memory-hungry on a CPU. The device is picked automatically (CUDA → MPS → CPU).
 
 ## Running
 
@@ -84,6 +84,7 @@ pip install -r requirements.txt
 python build_graph_index.py --max-images 50          # quick test first
 python build_graph_index.py                          # all 2,599 unique train images
 python build_graph_index.py --points-per-side 16 --overwrite   # faster, fewer small objects
+python build_graph_index.py --points-per-batch 16              # if memory runs out (same masks, can resume)
 
 # 2. Look at the graphs and what they retrieve
 python show_graph_examples.py --test-idx 0 --k 6
