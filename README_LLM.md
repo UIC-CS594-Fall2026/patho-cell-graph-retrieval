@@ -16,7 +16,7 @@ The code in `multimodalRAGbaseline.ipynb` was split into standalone scripts with
 
 ```bash
 pip install -r requirements.txt
-python build_index.py                      # --max-samples N for a quick subset
+python build_index.py                      # --max-samples N for a quick subset, --batch-size N for GPU memory
 python show_examples.py retrieval --test-idx 0 --k 5
 python show_examples.py rag --k 10         # random test row
 python evaluate.py --subset-size 50 --k 10 --output results/eval_k10.json
@@ -25,6 +25,7 @@ python evaluate.py --subset-size 50 --k 10 --output results/eval_k10.json
 ## Changes from the notebook
 
 - **Not rebuilding the index:** `build_index.py` won't overwrite an index that already exists unless you pass `--overwrite`. The existing `faiss_pathvqa_index_baseline/` keeps being used as it is.
+- **CLIP on the GPU, in batches:** CLIP runs on CUDA (or Apple MPS) when available, `--batch-size` images at a time (default 64). `build_index.py` embeds each distinct PathVQA image once and reuses the vector for every row that shares it (19,654 rows, 2,599 images), still giving one index entry per row. The vectors match the original one-at-a-time CPU ones: a 40-row rebuild had cosine 1.0 with the existing `faiss_pathvqa_index_baseline/`, so the existing index stays valid.
 - **Settings as arguments:** subset size, k, the index path and the MedGemma path (default `../google/medgemma-4b-it`) are command-line arguments instead of fixed values.
 - **Saving figures:** `show_examples.py` takes `--save-dir`, which saves the figures to files instead of opening a window. That helps on a GPU server with no display.
 - **Saving evaluation results:** `evaluate.py` can write each test case's result, including the retrieved image IDs, to a JSON file.
@@ -193,19 +194,31 @@ When several index folders are given, they are loaded and merged into one FAISS 
 
 PathVQA's images were taken from pathology textbooks and the PEIR library, and ARCH's books subset is also from pathology textbooks. If the same figure is in both, searching ARCH could return a PathVQA test image itself, along with a caption that may contain the answer. That would make RAG accuracy look better than it really is. [dedup_arch.py](dedup_arch.py) removes such images before indexing.
 
-**How duplicates are found.** Every ARCH image is compared with every unique PathVQA test image (`--splits test validation` also protects the validation split). An ARCH image is flagged if either check matches:
-- **Perceptual hash (pHash):** 64-bit hashes differ in at most `--phash-max` bits (default 8). This catches the same picture after resizing or re-compression.
-- **CLIP cosine:** cosine similarity is at least `--clip-min` (default 0.95). This also catches cropped or lightly edited copies. Different pathology images can still look alike to CLIP, so check this threshold with the review sheet.
+**How duplicates are found.** Every ARCH image is compared with every unique PathVQA test image (`--splits test validation` also protects the validation split). An ARCH image is flagged if, for the same test image, either rule holds:
+- **Perceptual hash (pHash):** the 64-bit hashes differ in at most `--phash-max` bits (default 8). This catches the same picture after resizing or re-compression.
+- **pHash and CLIP together:** at most `--crop-phash-max` bits (default 14) and CLIP cosine at least `--clip-min` (default 0.95). This catches light crops and edits.
+
+CLIP is never used on its own. With CLIP ViT-B/32, unrelated H&E images often score 0.95–0.98 cosine, while true copies can score as low as 0.89–0.93. A CLIP-only threshold of 0.95 would have removed 6 of 10 sampled ARCH images, all of them different pictures.
+
+**Calibration** (real CLIP, real PathVQA test split):
+
+| Pairs checked | Result |
+|---|---|
+| 367,653 pairs of the 858 distinct test images | pHash ≤ 8 matched only the 5 true duplicate pairs inside the test split. Pairs 10–12 bits apart were already different pictures. pHash ≤ 14 with cosine ≥ 0.95 also matched only true duplicates. |
+| Planted copies of test images | A half-size JPEG copy was caught (0 bits). A 90% centre crop was caught (10 bits, cosine 0.954). An 80% crop was **not** caught. |
+| 10 real ARCH images | None flagged. Their closest match to any test image was 16–20 bits. |
+
+Heavier crops and partial-figure overlaps can still slip through, so look at the borderline rows.
 
 **What "remove" means.** Flagged images are moved, not deleted, to `<arch_dir>/<subset>_set/images/removed_duplicates/`. The ARCH loader then skips them and reports how many it skipped. `python dedup_arch.py --restore` moves them back.
 
 **Outputs** (in `data/arch/`):
-- `duplicates_report.csv`: each flagged ARCH image, plus borderline ones (cosine ≥ `--review-min`, default 0.90). For each, it lists the closest PathVQA test row, the cosine, the pHash bit difference, whether it was flagged, and its caption.
+- `duplicates_report.csv`: each flagged ARCH image, plus borderline ones (pHash ≤ `--review-phash-max`, default 16). For each, it lists the matching PathVQA test row, the cosine, the pHash bit difference, whether it was flagged, and its caption.
 - `duplicates_review.png`: the first 40 pairs side by side (ARCH | PathVQA), most similar first.
-- The script also prints the median and 99th percentile of each ARCH image's best cosine, to help pick `--clip-min`.
+- The script also prints the closest pHash distance per ARCH image (median and 1st percentile).
 
 **Suggested workflow:**
-1. Run `--dry-run` and look at the review sheet. If pairs below the CLIP threshold are real duplicates, lower `--clip-min`. If flagged pairs are different images, raise it.
+1. Run `--dry-run` and look at the review sheet. If borderline (kept) pairs are real duplicates, raise `--crop-phash-max` or lower `--clip-min`. If flagged pairs are different images, tighten them.
 2. Run without `--dry-run`.
 3. If the ARCH indexes were already built, refresh them. `build_index.py --dataset arch --overwrite` re-embeds with CLIP. `build_graph_index.py --dataset arch` (no `--overwrite`) rebuilds the FAISS entries from the remaining images and reuses the existing graphs, so SAM 2 does not run again.
 
@@ -215,4 +228,4 @@ PathVQA's images were taken from pathology textbooks and the PEIR library, and A
 - **ARCH loading:** `load_arch_records` and image loading tested on the real `captions.json` files plus 5 real images from each subset.
 - **Merged retrieval:** tested with real FAISS on mock graph indexes for PathVQA and ARCH. This covered fingerprint search across both, `clip_graph` mapping of PathVQA rows and ARCH ids, skipping ids missing from the graph index, and refusing indexes with different settings.
 - **Not run:** SAM 2, DINOv3, CLIP and MedGemma.
-- **`dedup_arch.py`:** tested on real ARCH images against a mock PathVQA test split. The split held a half-size, JPEG re-encoded copy of one ARCH image, a duplicate row of it, and unrelated images. pHash distance was 0 bits for the copy and 28 bits between two different ARCH images. The dry run moved nothing, the real run removed exactly that image, the loader skipped it, and `--restore` brought it back. CLIP was replaced by a pixel embedding in this test, so the default `--clip-min` of 0.95 has not been calibrated on real CLIP scores.
+- **`dedup_arch.py`:** tested on real ARCH images against a mock PathVQA test split. The split held a half-size, JPEG re-encoded copy of one ARCH image, a duplicate row of it, and unrelated images. pHash distance was 0 bits for the copy and 28 bits between two different ARCH images. The dry run moved nothing, the real run removed exactly that image, the loader skipped it, and `--restore` brought it back. The thresholds were then calibrated with real CLIP on the real PathVQA test split (see above).

@@ -8,6 +8,7 @@ ARCH (ids 'arch_<subset>_<uuid>', with captions).
 
 import os
 
+import numpy as np
 import torch
 from datasets import load_dataset
 from dotenv import load_dotenv
@@ -28,23 +29,34 @@ DEFAULT_MEDGEMMA_PATH = "../google/medgemma-4b-it"
 
 
 # ---------------------------------------------------------------------------
-# CLIP embedding model (loaded on first use)
+# CLIP embedding model (loaded on first use, on the GPU when there is one)
 # ---------------------------------------------------------------------------
 _clip = None
+CLIP_BATCH_SIZE = 64
+
+
+def get_device():
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
 
 
 def get_clip():
     global _clip
     if _clip is None:
-        clip_model = CLIPModel.from_pretrained(CLIP_MODEL_ID)
+        device = get_device()
+        clip_model = CLIPModel.from_pretrained(CLIP_MODEL_ID).to(device)
         clip_processor = CLIPProcessor.from_pretrained(CLIP_MODEL_ID)
         clip_model.eval()
+        print(f"CLIP on {device}")
         _clip = (clip_model, clip_processor)
     return _clip
 
 
-def _normalize_clip_output(output):
-    """Return a normalized 1D numpy vector from CLIP output."""
+def _clip_features(output):
+    """Pull the (batch, dim) feature tensor out of a CLIP output."""
     if isinstance(output, torch.Tensor):
         features = output
     elif hasattr(output, "image_embeds") and output.image_embeds is not None:
@@ -57,9 +69,30 @@ def _normalize_clip_output(output):
         features = output.last_hidden_state[:, 0, :]
     else:
         raise ValueError("Unsupported CLIP output format")
+    return features
 
+
+def _normalize_clip_output(output):
+    """Return a normalized 1D numpy vector from CLIP output."""
+    features = _clip_features(output)
     features = features / features.norm(dim=-1, keepdim=True)
-    return features.squeeze().detach().cpu().numpy()
+    return features.squeeze().detach().float().cpu().numpy()
+
+
+def embed_images(images, batch_size=CLIP_BATCH_SIZE):
+    """Embed a list of PIL images with CLIP, batch_size at a time -> (n, dim) unit vectors."""
+    clip_model, clip_processor = get_clip()
+    device = next(clip_model.parameters()).device
+    chunks = []
+    for start in range(0, len(images), batch_size):
+        inputs = clip_processor(images=images[start:start + batch_size], return_tensors="pt").to(device)
+        with torch.no_grad():
+            features = _clip_features(clip_model.get_image_features(**inputs))
+        features = features / features.norm(dim=-1, keepdim=True)
+        chunks.append(features.detach().float().cpu().numpy())
+    if not chunks:
+        return np.zeros((0, clip_model.config.projection_dim), dtype=np.float32)
+    return np.concatenate(chunks)
 
 
 def embed_image(image_data):
@@ -68,12 +101,7 @@ def embed_image(image_data):
         image = Image.open(image_data).convert("RGB")
     else:  # If PIL Image
         image = image_data
-
-    clip_model, clip_processor = get_clip()
-    inputs = clip_processor(images=image, return_tensors="pt")
-    with torch.no_grad():
-        output = clip_model.get_image_features(**inputs)
-        return _normalize_clip_output(output)
+    return embed_images([image])[0]
 
 
 def embed_text(text):
@@ -85,7 +113,7 @@ def embed_text(text):
         padding=True,
         truncation=True,
         max_length=77,  # CLIP's max token length
-    )
+    ).to(next(clip_model.parameters()).device)
     with torch.no_grad():
         output = clip_model.get_text_features(**inputs)
         return _normalize_clip_output(output)

@@ -2,10 +2,20 @@
 
 PathVQA and ARCH both draw on pathology textbooks, so the same figure can be in
 both. Retrieving a test image's own copy (and its caption) from ARCH would leak the
-answer. An ARCH image is flagged when, against any PathVQA test image:
-  - its perceptual hash differs in <= --phash-max bits (same picture, resized or
-    re-encoded), or
-  - its CLIP image embedding has cosine >= --clip-min (also catches crops / edits).
+answer. An ARCH image is flagged when, against the same PathVQA test image:
+  - its 64-bit perceptual hash differs in <= --phash-max bits (default 8: the same
+    picture, resized or re-encoded), or
+  - its hash differs in <= --crop-phash-max bits (default 14) AND its CLIP cosine is
+    >= --clip-min (default 0.95): light crops / edits of the same picture.
+
+CLIP is never used on its own: with CLIP ViT-B/32, unrelated H&E images often score
+0.95-0.98 cosine, while true duplicates can score as low as ~0.89. These defaults
+were calibrated on the 858 distinct PathVQA test images (367,653 pairs): pHash <= 8
+matched only true duplicates (the split contains 5 duplicate pairs), 10-12 bits
+were already different images, and the combined rule matched only duplicates.
+A resized + re-encoded copy is caught (0 bits) and so was a 90% centre crop
+(10 bits, cosine 0.954); an 80% crop was not. Heavier crops are not reliably
+caught, so check the borderline rows in the report.
 
 Flagged images are moved to <arch_dir>/<subset>_set/removed_duplicates/, so they
 drop out of every ARCH index built afterwards. --restore moves them back. If the
@@ -14,14 +24,14 @@ ARCH indexes already exist, refresh them afterwards:
     python build_graph_index.py --dataset arch      # reuses built graphs, no SAM re-run
 
 Outputs in <arch_dir>:
-  duplicates_report.csv   flagged images plus borderline ones (cosine >= --review-min),
+  duplicates_report.csv   flagged images plus borderline ones (pHash <= --review-phash-max),
                           with scores and whether they were flagged
   duplicates_review.png   side-by-side ARCH / PathVQA pairs, for checking thresholds
 
 Usage:
     python dedup_arch.py --dry-run              # report only, move nothing
     python dedup_arch.py                        # move flagged images
-    python dedup_arch.py --clip-min 0.93        # stricter (removes more)
+    python dedup_arch.py --phash-max 10         # removes more (more false positives)
     python dedup_arch.py --splits test validation
     python dedup_arch.py --restore
 """
@@ -88,6 +98,20 @@ def arch_file(record, arch_dir, removed=False):
     return None
 
 
+def hash_and_embed(load_fns, desc, batch_size):
+    """pHash + CLIP-embed images given as zero-argument loaders, batch_size images in memory at a time."""
+    from rag_common import embed_images
+
+    hashes, embeddings = [], []
+    with tqdm(total=len(load_fns), desc=desc, unit="image") as bar:
+        for start in range(0, len(load_fns), batch_size):
+            images = [load() for load in load_fns[start:start + batch_size]]
+            hashes.extend(phash(image) for image in images)
+            embeddings.append(embed_images(images, batch_size))
+            bar.update(len(images))
+    return np.stack(hashes), np.concatenate(embeddings)
+
+
 def restore(arch_dir, subsets):
     moved = 0
     for subset in subsets:
@@ -131,11 +155,15 @@ def main():
     parser.add_argument("--arch-dir", default=None, help="Default: $ARCH_DIR or data/arch.")
     parser.add_argument("--subsets", nargs="+", choices=ARCH_SUBSETS, default=list(ARCH_SUBSETS))
     parser.add_argument("--splits", nargs="+", default=["test"], help="PathVQA splits to protect.")
-    parser.add_argument("--phash-max", type=int, default=8, help="Max differing pHash bits (of 64).")
-    parser.add_argument("--clip-min", type=float, default=0.95, help="Min CLIP cosine.")
-    parser.add_argument("--review-min", type=float, default=0.90,
-                        help="Also list (not remove) ARCH images with cosine >= this in the report.")
+    parser.add_argument("--phash-max", type=int, default=8,
+                        help="Flag if pHash differs in at most this many bits (of 64).")
+    parser.add_argument("--crop-phash-max", type=int, default=14,
+                        help="... or if pHash differs in at most this many bits AND CLIP cosine >= --clip-min.")
+    parser.add_argument("--clip-min", type=float, default=0.95)
+    parser.add_argument("--review-phash-max", type=int, default=16,
+                        help="Also list (not remove) ARCH images this close by pHash in the report.")
     parser.add_argument("--max-review-pairs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=64, help="Images per CLIP batch.")
     parser.add_argument("--dry-run", action="store_true", help="Write the report, move nothing.")
     parser.add_argument("--restore", action="store_true", help="Move previously removed images back.")
     args = parser.parse_args()
@@ -146,49 +174,48 @@ def main():
         restore(arch_dir, args.subsets)
         return
 
-    from rag_common import embed_image, get_dataset
+    from rag_common import get_dataset
 
     # PathVQA side
     ds = get_dataset()
     test_images = unique_test_images(args.splits)
     print(f"{len(test_images)} unique PathVQA images in {', '.join(args.splits)}")
-    test_hash, test_emb = [], []
-    for split, row in tqdm(test_images, desc="PathVQA pHash + CLIP", unit="image"):
-        image = ds[split][row]["image"].convert("RGB")
-        test_hash.append(phash(image))
-        test_emb.append(embed_image(image))
-    test_hash, test_emb = np.stack(test_hash), np.stack(test_emb)
+    test_hash, test_emb = hash_and_embed(
+        [lambda s=split, r=row: ds[s][r]["image"].convert("RGB") for split, row in test_images],
+        "PathVQA pHash + CLIP", args.batch_size,
+    )
 
     # ARCH side
     records = load_arch_records(args.subsets)
-    arch_hash, arch_emb = [], []
-    for record in tqdm(records, desc="ARCH pHash + CLIP", unit="image"):
+    for record in records:
         record["_path"] = arch_file(record, arch_dir)
-        image = Image.open(record["_path"]).convert("RGB")
-        arch_hash.append(phash(image))
-        arch_emb.append(embed_image(image))
-    arch_hash, arch_emb = np.stack(arch_hash), np.stack(arch_emb)
+    arch_hash, arch_emb = hash_and_embed(
+        [lambda p=record["_path"]: Image.open(p).convert("RGB") for record in records],
+        "ARCH pHash + CLIP", args.batch_size,
+    )
 
     # Compare every ARCH image with every PathVQA test image
     cos = arch_emb @ test_emb.T
     ham = np.concatenate([hamming_matrix(arch_hash[i:i + 512], test_hash)
                           for i in range(0, len(arch_hash), 512)])
-    best_cos, best_cos_j = cos.max(1), cos.argmax(1)
-    best_ham, best_ham_j = ham.min(1), ham.argmin(1)
+    by_phash = ham <= args.phash_max
+    by_crop = (ham <= args.crop_phash_max) & (cos >= args.clip_min)
+    pair_flagged = by_phash | by_crop  # judged per (ARCH, test) pair
+    flagged = pair_flagged.any(1)
 
-    flagged = (best_ham <= args.phash_max) | (best_cos >= args.clip_min)
-    print(f"Max CLIP cosine per ARCH image: median {np.median(best_cos):.3f}, "
-          f"99th pct {np.percentile(best_cos, 99):.3f}; "
-          f"{(best_cos >= args.review_min).sum()} >= {args.review_min}")
+    best_ham = ham.min(1)
+    print(f"Closest pHash per ARCH image: median {int(np.median(best_ham))} bits, "
+          f"1st pct {int(np.percentile(best_ham, 1))} bits")
     print(f"Flagged {flagged.sum()} of {len(records)} ARCH images "
-          f"({(best_ham <= args.phash_max).sum()} by pHash, {(best_cos >= args.clip_min).sum()} by CLIP)")
+          f"({by_phash.any(1).sum()} by pHash, {(by_crop.any(1) & ~by_phash.any(1)).sum()} more by pHash + CLIP)")
 
-    # Report (flagged + borderline), most similar first
+    # Report (flagged + borderline), closest first. The pair shown is the flagged one, or the closest by pHash.
     rows = []
-    for i in np.argsort(-best_cos):
-        if not (flagged[i] or best_cos[i] >= args.review_min):
+    for i in np.argsort(best_ham, kind="stable"):
+        if not (flagged[i] or best_ham[i] <= args.review_phash_max):
             continue
-        j = best_ham_j[i] if best_ham[i] <= args.phash_max else best_cos_j[i]
+        candidates = np.where(pair_flagged[i])[0] if flagged[i] else np.arange(ham.shape[1])
+        j = candidates[np.lexsort((-cos[i, candidates], ham[i, candidates]))[0]]
         split, row = test_images[j]
         rows.append((records[i], split, row, float(cos[i, j]), int(ham[i, j]), bool(flagged[i])))
 
