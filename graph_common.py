@@ -146,8 +146,19 @@ def segment_objects(image_np, cfg):
     h, w = image_np.shape[:2]
     generator = get_sam_generator(cfg)
     use_bf16 = cfg.sam_bf16 and get_device() == "cuda"
-    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-        masks = generator.generate(image_np)
+    while True:
+        try:
+            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                masks = generator.generate(image_np)
+            break
+        except torch.cuda.OutOfMemoryError:
+            # Out of GPU memory (e.g. several workers on one GPU): halve the prompt batch for
+            # the rest of this process and retry. Same masks, just more decoder passes.
+            if generator.points_per_batch <= 8:
+                raise
+            generator.points_per_batch //= 2
+            torch.cuda.empty_cache()
+            print(f"SAM 2 out of GPU memory; points_per_batch -> {generator.points_per_batch}")
 
     total = h * w
     kept = [m for m in masks

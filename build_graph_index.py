@@ -17,13 +17,18 @@ Usage:
     python build_graph_index.py --max-images 200     # quick subset
     python build_graph_index.py --points-per-side 16 # faster, fewer small objects
     python build_graph_index.py --points-per-batch 16 # less GPU/CPU memory, same masks
-    python build_graph_index.py --workers 4          # 4 processes share the GPU (~2 GB each)
+    python build_graph_index.py --workers 3 --points-per-batch 64  # 3 processes share one GPU
 """
+
+import os
+
+# Less fragmentation in PyTorch's GPU allocator, so several workers fit on one GPU.
+# Must be set before torch is imported; spawned workers inherit it.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 import glob
 import hashlib
-import os
 import shutil
 
 from datasets import Image as HFImage
@@ -79,9 +84,9 @@ WORKER_FILE = "graphs.worker{}.pkl"
 
 def build_graphs(todo, cfg, index_path, checkpoint_every, worker_id=None, arch_dir=None, threads=None):
     """Build graphs for `todo` and save them. In a worker process, saves to its own file."""
-    if worker_id is not None:  # fresh spawned process
-        import torch
+    import torch
 
+    if worker_id is not None:  # fresh spawned process
         set_arch_dir(arch_dir)
         if threads:
             torch.set_num_threads(threads)
@@ -97,7 +102,10 @@ def build_graphs(todo, cfg, index_path, checkpoint_every, worker_id=None, arch_d
             graphs[item["image_id"]] = image_to_graph(image, cfg)
             for stage in timings:
                 timings[stage] += LAST_TIMINGS[stage]
-            bar.set_postfix({f"{k}_s": f"{v / n_done:.2f}" for k, v in timings.items()})
+            postfix = {f"{k}_s": f"{v / n_done:.2f}" for k, v in timings.items()}
+            if torch.cuda.is_available():
+                postfix["gpu_gb"] = f"{torch.cuda.max_memory_reserved() / 1e9:.1f}"
+            bar.set_postfix(postfix)
         except Exception as e:
             print(f"Error building graph for {item['image_id']}: {e}")
         if n_done % checkpoint_every == 0:
