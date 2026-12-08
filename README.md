@@ -14,6 +14,48 @@ The goal of this programming project is to investigate whether existing image de
 
 Students will develop a system that integrates vector embeddings, vector database retrieval, and RAG to explore this question.
 
+## Project Description:
+
+**Project by** Md Shihab Shahriar, University of Illinois Chicago
+
+**Goal** Build graph from neighboring entities (cell, neclei, particles) in an image and index them to retrieve close images to the query image.
+
+**Step by step process or how the system functions**
+
+1. First to use the SAM 2 model to find the entities using segmentation
+2. Then describe each object using DinoV3
+3. Connect neighbouring objects with Delaunay triangulation to make a graph.
+4. Summarise each graph into a fingerprint and store it in FAISS.
+5. First get a shortlist of images usig CLIP embeddings stored in FAISS.
+5. Compare the query graph to each shortlisted image graph directly using Fused Gromov-Wasserstein.
+
+**Dataset: PathVQA**
+
+- 4,998 pathology images
+- 32,799 question-answer pairs
+- Derived from pathology textbooks and the Pathology Education Informational Resource (PEIR)
+
+Dataset: https://huggingface.co/datasets/flaviagiammarino/path-vqa
+
+**Dataset: ARCH**
+
+- 15,164 images pathology images
+- 11,816 bags, Each bag contains one or more images and their associated textual descriptions.
+- Textbooks and PubMed articles; multi-image bags with one caption
+
+Dataset: https://github.com/openmedlab/Awesome-Medical-Dataset/blob/main/resources/ARCH.md
+
+## Implementation details
+
+2. I used FAISS for the vector database
+2. I used openai/clip-vit-base-patch32 for CLIP embeddings
+3. I used google/medgemma-4b-it for the generation model.
+4. I used "facebook/sam2.1-hiera-small" for segmentation
+5. I used "facebook/dinov3-vits16-pretrain-lvd1689m" for object description
+6. I shortlisted using CLIP embeddings and chose from the shortlist using graph similarity or FGW
+
+
+
 ## Thought and Action Process
 
 1. I was not familier with how RAG is used for images and specially to niche domains. So, I gave the following prompt to Claude 5.5 (Thinking: Extra) to better understand the overall picture.
@@ -52,6 +94,41 @@ The document is much shorter but was a bit difficult to understand. So I prompte
 This should help me implement the actual retrieval with cell-graph.
 
 11. I also created a README_LLM.md for all the information created by LLMs regarding the project.
+
+12. For the graph similarity retrieval part the idea came from pathRAG paper
+"For analyzing this, cell graphs of cancer have been generated based on pathology images showing the distinct features compared with healthy cells at the cellular level and at the tissue level Gunduz et al. (2004). Cell graphs are one kind of entity graph where nodes and edges of the graphs denote tissue entities and
+their interactions. The entities can be nuclei, tissue regions, and glands. Entity graphs can simultaneously capture local entity environment and global
+tissue composition, illustrating an ideal way to capture domain-specific knowledge in pathology images. Entity graphs can improve the efficiency in diagnosis
+considering that only diagnostically relevant entities
+have been analyzed, instead of analyzing the entire
+pathology images Shaban et al. (2020). Generating
+entity graphs requires a complex workflow including
+stain normalization, tissue detection, entity detection, entity encoding, and constructing graph topology. HistoCartography is an open-source Python library that unifies a set of histology image manipulation tools to build entity graphs Graham et al. (2019); Ahmedt-Aristizabal et al. (2022), including
+stain normalization, tissue detection, nuclei detection, tissue component detection, feature extraction, and cell graph builders."
+
+They use cell graphs but I saw the images in pathVQA are actually not all cell images. I wanted to use something more general. So, I decided to first segment the image then use vectors to describe each segmented object. Here, I found out SAM 2 is the best for segmentation and Dinov3 is the best for describing each object. I couldnt understand how to make the graph for similarity because I actually need approximate neighbor search. I explored about graph search similarity and Delaunay triangulation intrigued me since this was taught in class. The part about comparing the graph with Fused Gromov-Wasserstein was suggested by Claude from prior research papers related to almost similar graph comparison. 
+
+13. Then I used the following prompt to build the scripts (Claude code: Opus 5.5 Medium)
+"I want to use graphs to check similar images in terms of how the entities are arranged. The main idea I have is:
+First to use the SAM 2 model to find the objects
+Then describe each object using DinoV3
+Connect neighbouring objects with Delaunay triangulation to make a graph.
+Describe each object's surroundings
+Summarise each graph into a fingerprint and store it in FAISS like we did
+shortlist of images with similar fingerprints.
+Compare the query graph to each shortlisted graph directly using Fused Gromov-Wasserstein
+Write the code to similarly use pathvqa training set.
+write instructions to run in README_LLM.md"
+
+14. To combine the two rankings from general CLIP embedding retrieval and graph retrieval I made the decision to use CLIP shortlist first (top 50) then use graph retrieval (top 5 or 10) because only graph retrieval examples didnt show much similarity upon inspection of a few examples.
+
+15. In practice I upon viewing a few retrieval examples felt the retrieved images may be similar but since the training subset is also a VQA dataset the retrieved images and their questions and and answers were not helping much. So I looked for a pathology image captioned dataset and found ARCH to be very similar to pathVQA.
+
+16. I indexed ARCH after checking if there are any duplicated images from the test subset of pathVQA. I wanted to retrieve from both pathVQA training subset and ARCH. So, I used the following prompt (Claude code: Opus 5.5 Medium)
+"I want to use ARCH dataset as an index as well. Add the scripts to download it , put it in the same pipeline to index it, can I retrieve from both indexes?"
+
+
+
 ## Suggested Resources
 
 **Dataset: PathVQA**
