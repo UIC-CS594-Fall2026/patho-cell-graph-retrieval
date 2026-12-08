@@ -218,3 +218,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+faiss_pathvqa_index_baseline/
+
+.DS_Store

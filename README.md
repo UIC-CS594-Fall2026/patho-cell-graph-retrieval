@@ -2,7 +2,7 @@
 
 Build graph from neighboring entities (cell, neclei, particles) in an image and index them to retrieve close images to the query image.
 
-Required video description [Multimodal retrieval with image-entity-graph indexes](LINK)
+Required video description [Multimodal retrieval with image-entity-graph indexes](https://youtu.be/O6UG9WtgTEc)
 
 ## CS 594: Vector Databases — Programming Project
 
