@@ -1,4 +1,10 @@
-# CS 594: Vector Databases — Programming Project
+# PATHO-CELL GRAPH RETRIEVAL
+
+Build graph from neighboring entities (cell, neclei, particles) in an image and index them to retrieve close images to the query image.
+
+Required video description [Multimodal retrieval with image-entity-graph indexes](LINK)
+
+## CS 594: Vector Databases — Programming Project
 
 **University of Illinois Chicago | Fall 2026**
 
@@ -54,7 +60,76 @@ Dataset: https://github.com/openmedlab/Awesome-Medical-Dataset/blob/main/resourc
 5. I used "facebook/dinov3-vits16-pretrain-lvd1689m" for object description
 6. I shortlisted using CLIP embeddings and chose from the shortlist using graph similarity or FGW
 
+## Evaluations
 
+All runs use first 200 PathVQA test questions (`--subset-size 200`), top `--k 10` retrieved images, exact-match accuracy. For `graph` and `clip_graph`, a shortlist of 50 images (`--shortlist 50`) is re-ranked with Fused Gromov-Wasserstein (`--alpha 0.5`).
+
+| # | Retriever | Index | Shortlist (50) from | Ranked by | Command |
+|---|-----------|-------|---------------------|-----------|---------|
+| 1 | `clip` | PathVQA train | – | CLIP cosine | 21.00% |
+| 2 | `clip` | ARCH | – | CLIP cosine | 1.00% |
+| 3 | `clip` | PathVQA + ARCH | – | CLIP cosine | 21.00% |
+| 4 | `graph` | PathVQA train | graph fingerprint | FGW | 10.50% |
+| 5 | `graph` | ARCH | graph fingerprint | FGW | 1.50% |
+| 6 | `graph` | PathVQA + ARCH | graph fingerprint | FGW | 11.00% |
+| 7 | `clip_graph` | PathVQA train | CLIP | FGW | 12.00% |
+| 8 | `clip_graph` | ARCH | CLIP | FGW | 1.50%
+| 9 | `clip_graph` | PathVQA + ARCH | CLIP | FGW | 14.00% |
+
+
+## Usage
+
+Using baseline multimodal RAG
+```bash
+pip install -r requirements.txt
+python build_index.py                      # --max-samples N for a quick subset, --batch-size N for GPU memory
+python show_examples.py retrieval --test-idx 0 --k 5
+python show_examples.py rag --k 10         # random test row
+python evaluate.py --subset-size 50 --k 10 --output results/eval_k10.json
+```
+Using image graph indexed RAG
+```bash
+# 1. Build the graph index (resumable: re-run the same command after an interruption)
+python build_graph_index.py --max-images 50          # quick test first
+python build_graph_index.py                          # all 2,599 unique train images
+python build_graph_index.py --points-per-side 16 --overwrite   # faster, fewer small objects
+python build_graph_index.py --points-per-batch 16              # if memory runs out (same masks, can resume)
+
+# 2. Look at the graphs and what they retrieve
+python show_graph_examples.py --test-idx 0 --k 6
+python show_graph_examples.py --test-idx 0 --alpha 0.8 --save-dir figures   # weight structure more
+
+# 3. Retrieval / RAG examples and evaluation with either retriever
+python show_examples.py retrieval --retriever graph --test-idx 0 --k 5
+python show_examples.py rag --retriever graph --k 5
+python evaluate.py --retriever graph --k 5 --subset-size 50 --output results/eval_graph_k5.json
+python evaluate.py --retriever clip  --k 5 --subset-size 50 --output results/eval_clip_k5.json
+python evaluate.py --retriever clip_graph --k 5 --subset-size 50 --output results/eval_clip_graph_k5.json
+```
+
+Using ARCH dataset with RAG pipeline
+```bash
+# 1. Download (needs ~6 GB for the zips + ~6 GB extracted; zips are removed afterwards)
+python download_arch.py                     # both subsets -> data/arch
+python download_arch.py --subsets pubmed    # only the 0.5 GB PubMed subset
+python download_arch.py --arch-dir /path/to/arch   # elsewhere (then pass --arch-dir or set ARCH_DIR later too)
+
+# 1b. Remove ARCH copies of PathVQA test images (before indexing)
+python dedup_arch.py --dry-run              # report only: check data/arch/duplicates_review.png
+python dedup_arch.py                        # move the flagged images out
+
+# 2. Index ARCH with both pipelines
+python build_index.py --dataset arch                 # CLIP -> faiss_arch_clip_index/
+python build_graph_index.py --dataset arch           # graphs -> faiss_arch_graph_index/ (GPU; resumable)
+python build_graph_index.py --dataset arch --max-images 50   # quick test first
+
+# 3. Retrieve from PathVQA only, ARCH only, or both
+python show_examples.py retrieval --retriever clip  --index-set both --test-idx 0
+python show_graph_examples.py --test-idx 0 --graph-index-path faiss_pathvqa_graph_index faiss_arch_graph_index
+python evaluate.py --retriever clip       --index-set arch --k 5 --output results/eval_clip_arch_k5.json
+python evaluate.py --retriever graph      --index-set both --k 5 --output results/eval_graph_both_k5.json
+python evaluate.py --retriever clip_graph --index-set both --k 5 --output results/eval_clip_graph_both_k5.json
+```
 
 ## Thought and Action Process
 
@@ -63,13 +138,13 @@ Dataset: https://github.com/openmedlab/Awesome-Medical-Dataset/blob/main/resourc
 
 I was previously fascinated by how good dino v3 is and some usage of diffusion models and use of RAG when needed. I wanted to use those so I included them in the prompt.
 
-It created a document which I have exported here as a markdown file. (Link)
+It created a document which I have exported here as a markdown file. ([Multimodal RAG for niche image QA](Multimodal%20RAG%20for%20niche%20image%20QA.md))
 
 The document is a pain to read but it gave me some good insights and some relevant papers.
 
 2. I then asked Claude 5.5 (Thinking: Medium) to give me some more insights about pathology as I felt I need to understand more about it to start.
 
-It created another document which I have exported here as a markdown file. (Link)
+It created another document which I have exported here as a markdown file. ([Retrieval in computational pathology tasks and datasets](Retrieval%20in%20computational%20pathology%20tasks%20and%20datasets.md))
 
 The document is much shorter but was a bit difficult to understand. So I prompted it to add some primer about pathology for those who are not familier.
 
@@ -95,7 +170,8 @@ This should help me implement the actual retrieval with cell-graph.
 
 11. I also created a README_LLM.md for all the information created by LLMs regarding the project.
 
-12. For the graph similarity retrieval part the idea came from pathRAG paper
+12. For the graph similarity retrieval part the idea came from a paper named [Path-RAG](https://arxiv.org/pdf/2411.17073) which uses pathVQA dataset for RAG.
+
 "For analyzing this, cell graphs of cancer have been generated based on pathology images showing the distinct features compared with healthy cells at the cellular level and at the tissue level Gunduz et al. (2004). Cell graphs are one kind of entity graph where nodes and edges of the graphs denote tissue entities and
 their interactions. The entities can be nuclei, tissue regions, and glands. Entity graphs can simultaneously capture local entity environment and global
 tissue composition, illustrating an ideal way to capture domain-specific knowledge in pathology images. Entity graphs can improve the efficiency in diagnosis
@@ -126,8 +202,6 @@ write instructions to run in README_LLM.md"
 
 16. I indexed ARCH after checking if there are any duplicated images from the test subset of pathVQA. I wanted to retrieve from both pathVQA training subset and ARCH. So, I used the following prompt (Claude code: Opus 5.5 Medium)
 "I want to use ARCH dataset as an index as well. Add the scripts to download it , put it in the same pipeline to index it, can I retrieve from both indexes?"
-
-
 
 ## Suggested Resources
 
